@@ -1,3 +1,4 @@
 .env
+backup/
 config.yml
 __pycache__/

@@ -12,6 +12,7 @@ from . import tickets
 from .core import (
     Device, DeviceError, InstallError, Sources, best_per_signer, download, read_json, write_json,
 )
+from .backup import Backup
 from .repo import Repo
 
 log = logging.getLogger("app-manager")
@@ -87,17 +88,22 @@ class Worker:
     def __init__(self, settings, data_dir):
         self.settings = settings
         self.repo = Repo(settings, data_dir)
+        self.backup = Backup(settings, self.repo, data_dir)
         self.data_dir = data_dir
         self.failures = Failures(data_dir / "failures.json")
         self.state_path = data_dir / "state.json"
-        self.state = {"devices": {}, "events": [], "sources": {}, **read_json(self.state_path, {})}
+        self.state = {"devices": {}, "events": [], "sources": {}, "backup": {}, **read_json(self.state_path, {})}
         self.busy = None
         self.jobs = deque()
         self.wake = threading.Condition(threading.RLock())  # schützt state, busy und jobs
         self.pending = set()  # nach dem geplanten Lauf noch offene Geräte
         self.retry_at = None
-        self.schedule = settings.get()["schedule"]
-        self.due = next_run(self.schedule, dt.datetime.now())
+        self._plan()
+
+    def _plan(self):
+        values, now = self.settings.get(), dt.datetime.now()
+        self.schedules = (values["schedule"], values["backup"]["schedule"])
+        self.due, self.backup_due = (next_run(s, now) for s in self.schedules)
 
     # --- für die Weboberfläche
 
@@ -105,12 +111,17 @@ class Worker:
         with self.wake:
             return {
                 **copy.deepcopy(self.state), "busy": self.busy, "queued": len(self.jobs),
-                "next_run": self.due.timestamp(),
+                "next_run": self.due.timestamp(), "next_backup": self.backup_due.timestamp(),
                 "retry_at": self.retry_at.timestamp() if self.retry_at else None,
             }
 
     def request(self, device_ids=None, install=False, packages=None):
-        job = {"devices": device_ids, "install": install, "packages": packages, "scheduled": False}
+        self._enqueue({"devices": device_ids, "install": install, "packages": packages, "scheduled": False})
+
+    def request_backup(self):
+        self._enqueue({"backup": True})
+
+    def _enqueue(self, job):
         with self.wake:
             if job not in self.jobs:
                 self.jobs.append(job)
@@ -138,9 +149,8 @@ class Worker:
                 del self.state["devices"][device_id]
                 self.failures.forget(device_id)
             self.pending &= known
-            if settings["schedule"] != self.schedule:
-                self.schedule = settings["schedule"]
-                self.due = next_run(self.schedule, dt.datetime.now())
+            if (settings["schedule"], settings["backup"]["schedule"]) != self.schedules:
+                self._plan()
             self._save()
             self.wake.notify_all()
 
@@ -161,8 +171,12 @@ class Worker:
             while True:
                 now = dt.datetime.now()
                 settings = self.settings.get()
+                if now >= self.backup_due:
+                    self.backup_due = next_run(self.schedules[1], now)
+                    if settings["backup"]["enabled"]:
+                        return {"backup": True}
                 if now >= self.due:
-                    self.due = next_run(self.schedule, now)
+                    self.due = next_run(self.schedules[0], now)
                     self.retry_at = None
                     return {"devices": None, "install": settings["auto_update"], "packages": None, "scheduled": True}
                 if self.jobs:
@@ -179,7 +193,10 @@ class Worker:
         while True:
             job = self._next_job()
             try:
-                self.run(job)
+                if job.get("backup"):
+                    self.run_backup()
+                else:
+                    self.run(job)
             except Exception as error:
                 log.exception("Lauf abgebrochen")
                 self.event("error", f"Lauf abgebrochen: {error}")
@@ -190,6 +207,32 @@ class Worker:
     def _progress(self, text):
         with self.wake:
             self.busy = text
+
+    def run_backup(self):
+        status = {"last_run": time.time()}
+        try:
+            name, size, errors = self.backup.run(self._progress)
+            error = "; ".join(f"{k}: {v}" if not v.startswith(k) else v for k, v in errors.items())
+            status |= {"name": name, "size": size}
+        except Exception as problem:
+            log.exception("Backup fehlgeschlagen")
+            error = str(problem)
+        ticket = self.state["backup"].get("ticket")
+        if error:
+            self.event("error", f"Backup fehlgeschlagen: {error}")
+            config = self.settings.get()["tickets"]
+            if config["enabled"] and config["on_backup"] and not ticket:
+                try:
+                    ticket = self.create_ticket("App-Manager: Backup fehlgeschlagen", error, "normal")
+                except tickets.TicketError as problem:
+                    self.event("error", str(problem))
+        else:
+            self.event("ok", f"Backup {name} gespeichert")
+            status["last_success"], ticket = status["last_run"], None
+        with self.wake:
+            self.state["backup"] = {"last_success": self.state["backup"].get("last_success"), **status,
+                                    "error": error or None, "ticket": ticket}
+            self._save()
 
     def run(self, job):
         settings = self.settings.get()

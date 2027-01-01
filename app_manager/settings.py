@@ -19,7 +19,13 @@ DEFAULTS = {
     "retry_minutes": 30,
     "auto_update": True,
     "repo": {"enabled": True, "url": "", "name": "App-Manager", "password": "", "github": True},
-    "tickets": {"enabled": False, "url": "", "key": "", "offline_days": 3, "on_rejected": True},
+    "tickets": {"enabled": False, "url": "", "key": "", "offline_days": 3, "on_rejected": True,
+                "on_backup": True},
+    "backup": {
+        "enabled": False, "schedule": "03:00", "keep": 14, "encrypt": False, "password": "",
+        "local": {"enabled": True},
+        "sftp": {"enabled": False, "host": "", "port": 22, "user": "", "password": "", "path": "app-manager"},
+    },
 }
 
 HOST = r"[A-Za-z0-9][A-Za-z0-9.-]*"
@@ -85,6 +91,7 @@ def _tickets(raw, old):
         "key": str(raw.get("key") or "").strip() or old["key"],
         "offline_days": _number(raw.get("offline_days"), 0, 365, "Tage bis zum Ticket"),
         "on_rejected": bool(raw.get("on_rejected")),
+        "on_backup": bool(raw.get("on_backup")),
     }
     if tickets["enabled"] and not (tickets["url"] and tickets["key"]):
         raise ValueError("Für Tickets werden Cockpit-Adresse und API-Key gebraucht")
@@ -106,6 +113,45 @@ def _repo(raw):
     }
 
 
+def _time(value):
+    try:
+        return dt.datetime.strptime(str(value), "%H:%M").strftime("%H:%M")
+    except ValueError:
+        raise ValueError("Uhrzeit bitte als HH:MM angeben") from None
+
+
+def sftp_config(raw, old, required=True):
+    config = {
+        "enabled": bool(raw.get("enabled")),
+        "host": str(raw.get("host") or "").strip(), "user": str(raw.get("user") or "").strip(),
+        "port": _number(raw.get("port") or 22, 1, 65535, "Der SFTP-Port"),
+        "path": str(raw.get("path") or "").strip().rstrip("/") or ("/" if str(raw.get("path")).startswith("/") else ""),
+        "password": str(raw.get("password") or "") or old["password"],  # leer heißt "unverändert"
+    }
+    if required:
+        _match(HOST, config["host"], "Ungültiger SFTP-Server")
+        if not config["user"]:
+            raise ValueError("Der SFTP-Benutzer fehlt")
+    return config
+
+
+def _backup(raw, old):
+    sftp = raw.get("sftp") or {}
+    backup = {
+        "enabled": bool(raw.get("enabled")), "schedule": _time(raw.get("schedule")),
+        "keep": _number(raw.get("keep"), 1, 1000, "Anzahl der Backups"),
+        "encrypt": bool(raw.get("encrypt")),
+        "password": str(raw.get("password") or "") or old["password"],
+        "local": {"enabled": bool((raw.get("local") or {}).get("enabled"))},
+        "sftp": sftp_config(sftp, old["sftp"], required=bool(sftp.get("enabled"))),
+    }
+    if backup["encrypt"] and len(backup["password"]) < 12:
+        raise ValueError("Das Backup-Passwort braucht mindestens 12 Zeichen")
+    if backup["enabled"] and not (backup["local"]["enabled"] or backup["sftp"]["enabled"]):
+        raise ValueError("Für das Backup ist kein Ziel eingeschaltet")
+    return backup
+
+
 def validate(raw, old):
     """Nimmt auch Teiländerungen an; was fehlt, bleibt wie in old."""
     raw = {**old, **{k: v for k, v in raw.items() if k in DEFAULTS}}
@@ -114,10 +160,6 @@ def validate(raw, old):
         values = [d[key] for d in devices]
         if len(set(values)) != len(values):
             raise ValueError(f"{label} ist doppelt vergeben")
-    try:
-        schedule = dt.datetime.strptime(str(raw["schedule"]), "%H:%M").strftime("%H:%M")
-    except ValueError:
-        raise ValueError("Uhrzeit bitte als HH:MM angeben") from None
     github = [_github(g) for g in raw["github"]]
     if len({g["package"] for g in github}) != len(github):
         raise ValueError("Ein Paket ist unter GitHub doppelt eingetragen")
@@ -127,10 +169,11 @@ def validate(raw, old):
         "github": github,
         "exclude": sorted({_match(PACKAGE, p, "Ungültiger Paketname") for p in raw["exclude"]}),
         "include": sorted({_match(PACKAGE, p, "Ungültiger Paketname") for p in raw["include"]}),
-        "schedule": schedule,
+        "schedule": _time(raw["schedule"]),
         "retry_minutes": _number(raw["retry_minutes"], 1, 1440, "Abstand der Wiederholungen"),
         "auto_update": bool(raw["auto_update"]),
         "repo": _repo(raw["repo"]),
+        "backup": _backup(raw["backup"], old["backup"]),
         "tickets": _tickets(raw["tickets"], old["tickets"]),
     }
 
@@ -139,7 +182,12 @@ class Settings:
     def __init__(self, data_dir):
         self.path = data_dir / "settings.json"
         self.lock = threading.Lock()
-        self.values = {**copy.deepcopy(DEFAULTS), **read_json(self.path, {})}
+        # Auch in den Unterpunkten auffüllen, was eine ältere Version noch nicht kannte.
+        stored = read_json(self.path, {})
+        self.values = {
+            k: {**default, **stored.get(k, {})} if isinstance(default, dict) else stored.get(k, default)
+            for k, default in copy.deepcopy(DEFAULTS).items()
+        }
 
     def get(self):
         with self.lock:
@@ -148,6 +196,9 @@ class Settings:
     def public(self):
         values = self.get()
         values["tickets"]["has_key"] = bool(values["tickets"].pop("key"))
+        backup = values["backup"]
+        for part in (backup, backup["sftp"]):
+            part["has_password"] = bool(part.pop("password"))
         return values
 
     def update(self, raw):

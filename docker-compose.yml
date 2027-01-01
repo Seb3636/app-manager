@@ -15,6 +15,8 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     volumes:
       - data:/data
+      # Ziel der lokalen Backups, anderer Ordner über BACKUP_DIR in .env
+      - ${BACKUP_DIR:-./backup}:/backup
 
 volumes:
   data:

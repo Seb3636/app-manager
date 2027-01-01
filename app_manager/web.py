@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -18,7 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import core, tickets
-from .settings import HOST
+from .backup import BackupError
+from .settings import HOST, sftp_config
 
 log = logging.getLogger("app-manager")
 
@@ -89,10 +91,40 @@ class Api:
             "/api/state": self.state, "/api/settings": self.save_settings, "/api/run": self.run,
             "/api/pair": self.pair, "/api/tickets": self.ticket, "/api/tickets/test": self.test_tickets,
             "/api/repo/delete": self.delete_apk,
+            "/api/backup/run": self.run_backup, "/api/backup/list": lambda _: self.worker.backup.listing(),
+            "/api/backup/test": self.test_sftp, "/api/backup/forget-host": self.forget_host,
+            "/api/backup/restore": self.restore,
         }
 
     def state(self, _):
-        return {**self.worker.snapshot(), "settings": self.settings.public(), "repo": self.repo_state()}
+        return {**self.worker.snapshot(), "settings": self.settings.public(), "repo": self.repo_state(),
+                "ssh_key": self.worker.backup.public_key(),
+                "sftp_host_key": self.worker.backup.host_fingerprint(self.settings.get()["backup"]["sftp"])}
+
+    def run_backup(self, _):
+        self.worker.request_backup()
+        return {"ok": True}
+
+    def _sftp(self, data):
+        return sftp_config(data, self.settings.get()["backup"]["sftp"])
+
+    def test_sftp(self, data):
+        config = self._sftp(data)
+        self.worker.backup.check_sftp(config)
+        return {"host_key": self.worker.backup.host_fingerprint(config)}
+
+    def forget_host(self, data):
+        self.worker.backup.forget_host(self._sftp(data))
+        return {"ok": True}
+
+    def restore(self, data):
+        if self.worker.snapshot()["busy"]:
+            raise ApiError(409, "Gerade läuft noch eine Aktion, bitte danach erneut versuchen")
+        self.worker.backup.stage(str(data.get("target")), str(data.get("name")), str(data.get("password") or ""))
+        log.info("Neustart zum Wiederherstellen von %s", data.get("name"))
+        # Erst antworten, dann beenden; Docker startet den Container neu und der Start spielt alles ein.
+        threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        return {"ok": True}
 
     def repo_link(self, scheme_prefix=False):
         """Adresse samt Fingerabdruck; mit fdroidrepos:// öffnet sie direkt die F-Droid-App."""
@@ -349,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(error.status, {"error": str(error)})
         except (ValueError, TypeError, AttributeError) as error:
             self._send(400, {"error": str(error)})
-        except (core.DeviceError, tickets.TicketError) as error:
+        except (core.DeviceError, tickets.TicketError, BackupError) as error:
             self._send(502, {"error": str(error)})
 
 

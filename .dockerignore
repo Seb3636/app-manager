@@ -1,3 +1,4 @@
 *
 !app_manager
+!docker-entrypoint.sh
 **/__pycache__

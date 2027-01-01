@@ -4,6 +4,8 @@ let state = null
 let shown = ''            // zuletzt gezeichneter Stand, damit Eingaben nicht verloren gehen
 let filter = 'all'
 let search = ''
+let backups = null        // Liste der vorhandenen Backups, null = noch nicht geladen
+let backupsFor            // Stand, zu dem sie gehört
 const root = document.getElementById('app')
 
 // ---------------------------------------------------------------- Helfer
@@ -272,7 +274,7 @@ function viewDevice(id) {
   ]
 }
 
-const megabytes = bytes => `${(bytes / 1048576).toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB`
+const fileSize = bytes => bytes < 1e5 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1048576).toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB`
 
 async function upload(files) {
   for (const file of files) {
@@ -322,7 +324,7 @@ function viewRepo() {
   const version = (app, v) => h('div', { class: 'row' },
     h('div', { class: 'main' },
       h('div', {}, v.version),
-      h('div', { class: 'sub' }, [`Build ${v.code}`, v.abis.length && v.abis.join(', '), megabytes(v.size), when(v.added)].filter(Boolean).join(', '))),
+      h('div', { class: 'sub' }, [`Build ${v.code}`, v.abis.length && v.abis.join(', '), fileSize(v.size), when(v.added)].filter(Boolean).join(', '))),
     h('div', { class: 'side' }, v.source === 'github' ? `GitHub: ${v.origin}` : 'Hochgeladen'),
     v.source === 'upload' && button('Löschen', async () => {
       if (!confirm(`${v.name} ${v.version} aus der Paketquelle löschen? Installierte Apps bleiben auf den Geräten.`)) return
@@ -342,6 +344,66 @@ function viewRepo() {
           h('div', { class: 'main' }, h('div', { class: 'title' }, app.name), h('div', { class: 'sub' }, app.package))),
         app.versions.map(v => version(app, v))))
       : h('div', { class: 'rows' }, h('div', { class: 'empty' }, 'Noch keine Apps. Lade eine APK hoch oder trage in den Einstellungen Apps aus GitHub-Releases ein.')),
+  ]
+}
+
+const TARGETS = { local: 'Lokaler Ordner', sftp: 'SFTP' }
+
+function backupDate(name) {
+  const [, y, mo, d, h1, m] = name.match(/_(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/)
+  return `${d}.${mo}.${y}, ${h1}:${m}`
+}
+
+async function loadBackups() {
+  backupsFor = state.backup.last_run
+  try {
+    backups = await api('backup/list', {})
+  } catch (error) {
+    backups = { local: { files: [], error: error.message } }
+  }
+  if (location.hash === '#/backup') draw()
+}
+
+function restoreDialog(target, file) {
+  const encrypted = file.name.endsWith('.enc')
+  dialog('Backup wiederherstellen', [
+    h('p', {}, `Backup vom ${backupDate(file.name)} einspielen? Einstellungen, Paketquelle und alle Schlüssel werden ersetzt, auch das Anmeldepasswort. Der App-Manager startet dabei neu.`),
+    encrypted && field('Backup-Passwort', h('input', { name: 'password', type: 'password', autocomplete: 'off' }),
+      state.settings.backup.has_password ? 'Leer lassen, um das gespeicherte zu verwenden.' : ''),
+  ], 'Wiederherstellen', async data => {
+    await api('backup/restore', { target, name: file.name, password: data.password })
+    toast('Backup geladen, der App-Manager startet neu')
+    backups = null
+    setTimeout(() => location.reload(), 9000)
+  })
+}
+
+function viewBackup() {
+  const config = state.settings.backup
+  const info = state.backup
+  const active = Object.keys(TARGETS).filter(k => config[k].enabled)
+  if (active.length && (backups === null || backupsFor !== info.last_run) && !state.busy) loadBackups()
+  return [
+    h('div', { class: 'bar' },
+      h('div', { class: 'grow' }, h('h1', {}, 'Backup'),
+        h('p', { class: 'sub' }, state.busy ? statusLine()
+          : `Letztes erfolgreiches Backup: ${when(info.last_success)}. ${config.enabled ? `Nächstes: ${when(state.next_backup)}` : 'Automatisches Backup ist aus.'}`)),
+      active.length > 0 && button('Jetzt sichern', async () => { await api('backup/run', {}); await refresh() }, 'primary')),
+    info.error && h('p', { class: 'crit' }, `Letzter Versuch fehlgeschlagen: ${info.error}`),
+    !config.encrypt && config.sftp.enabled && h('p', { class: 'warn' }, 'Die Backups liegen unverschlüsselt auf dem SFTP-Server. Sie enthalten Passwörter und den ADB-Schlüssel deiner Geräte.'),
+    active.map(kind => {
+      const list = backups?.[kind]
+      return h('section', { class: 'rows' },
+        h('div', { class: 'row head' }, h('div', { class: 'main' }, h('div', { class: 'title' }, TARGETS[kind]))),
+        list?.error && h('div', { class: 'empty crit' }, list.error),
+        list && !list.error && !list.files.length && h('div', { class: 'empty' }, 'Noch kein Backup.'),
+        !list && h('div', { class: 'empty' }, 'Wird geladen …'),
+        list?.files.map(file => h('div', { class: 'row' },
+          h('div', { class: 'main' }, h('div', {}, backupDate(file.name)),
+            h('div', { class: 'sub' }, `${fileSize(file.size)}${file.name.endsWith('.enc') ? ', verschlüsselt' : ''}`)),
+          button('Wiederherstellen', () => restoreDialog(kind, file), 'plain'))))
+    }),
+    h('div', { class: 'bar' }, h('a', { class: 'link', href: '#/einstellungen' }, 'Ziele und Zeitplan einstellen')),
   ]
 }
 
@@ -366,7 +428,8 @@ function viewSettings() {
       e.preventDefault()
       act(e.submitter, async () => {
         await save(collect(e.target.elements))
-        if (e.target.contains(key)) key.value = ''
+        for (const secret of [key, sftp.password, backupPassword]) if (e.target.contains(secret)) secret.value = ''
+        hints()
         key.placeholder = keyHint()
       }, 'Gespeichert')
     },
@@ -382,6 +445,23 @@ function viewSettings() {
   const url = h('input', { name: 'url', type: 'url', value: s.tickets.url, placeholder: 'https://cockpit.example.de' })
   const keyHint = () => state.settings.tickets.has_key ? 'gespeichert, zum Ändern neu eingeben' : 'itw_…'
   const key = h('input', { name: 'key', type: 'password', autocomplete: 'new-password', placeholder: keyHint() })
+
+  const b = s.backup
+  const sftp = {
+    host: h('input', { name: 'host', value: b.sftp.host, placeholder: 'nas.example.de' }),
+    port: h('input', { name: 'port', type: 'number', min: 1, max: 65535, value: b.sftp.port }),
+    user: h('input', { name: 'user', value: b.sftp.user, autocomplete: 'off' }),
+    password: h('input', { name: 'sftp_password', type: 'password', autocomplete: 'new-password' }),
+    path: h('input', { name: 'path', value: b.sftp.path, placeholder: 'app-manager' }),
+  }
+  const sftpValues = () => Object.fromEntries(Object.entries(sftp).map(([k, el]) => [k, el.value]))
+  const backupPassword = h('input', { name: 'password', type: 'password', autocomplete: 'new-password' })
+  const hints = () => {
+    const now = state.settings.backup
+    sftp.password.placeholder = now.sftp.has_password ? 'gespeichert' : 'leer = nur SSH-Schlüssel'
+    backupPassword.placeholder = now.has_password ? 'gespeichert' : 'mindestens 12 Zeichen'
+  }
+  hints()
 
   return [
     h('h1', {}, 'Einstellungen'),
@@ -399,8 +479,39 @@ function viewSettings() {
       h('p', { class: 'hint' }, 'Der Key entsteht im Cockpit unter "API & Widgets", Abschnitt "Website-Ticket-APIs". Name und Kunde der API stehen dann am Ticket.'),
       h('div', { class: 'fields' }, field('Gerät nicht erreichbar seit (Tage, 0 = nie)', h('input', { type: 'number', name: 'days', min: 0, max: 365, value: s.tickets.offline_days, required: true }))),
       check('Auch wenn Android ein Update ablehnt', h('input', { type: 'checkbox', name: 'rejected', checked: s.tickets.on_rejected })),
-    ], f => ({ tickets: { enabled: f.enabled.checked, url: f.url.value, key: f.key.value, offline_days: f.days.value, on_rejected: f.rejected.checked } }),
+      check('Auch wenn ein Backup fehlschlägt', h('input', { type: 'checkbox', name: 'backup', checked: s.tickets.on_backup })),
+    ], f => ({ tickets: { enabled: f.enabled.checked, url: f.url.value, key: f.key.value, offline_days: f.days.value, on_rejected: f.rejected.checked, on_backup: f.backup.checked } }),
     button('Verbindung prüfen', () => api('tickets/test', { url: url.value, key: key.value }), '', 'Adresse und API-Key stimmen')),
+
+    form('Backup', [
+      check('Automatisch sichern', h('input', { type: 'checkbox', name: 'enabled', checked: b.enabled })),
+      h('div', { class: 'fields' },
+        field('Täglich um', h('input', { type: 'time', name: 'schedule', value: b.schedule, required: true })),
+        field('Backups je Ziel behalten', h('input', { type: 'number', name: 'keep', min: 1, max: 1000, value: b.keep, required: true }))),
+      check('Verschlüsseln', h('input', { type: 'checkbox', name: 'encrypt', checked: b.encrypt })),
+      field('Backup-Passwort', backupPassword, 'Getrennt aufbewahren: Ohne dieses Passwort sind verschlüsselte Backups verloren.'),
+      check('In den lokalen Ordner sichern', h('input', { type: 'checkbox', name: 'local', checked: b.local.enabled })),
+      check('Per SFTP sichern', h('input', { type: 'checkbox', name: 'sftp', checked: b.sftp.enabled })),
+      h('div', { class: 'fields' }, field('Server', sftp.host), field('Port', sftp.port), field('Benutzer', sftp.user),
+        field('Passwort', sftp.password), field('Ordner', sftp.path)),
+      h('div', { class: 'stack' }, h('p', { class: 'hint' }, 'Statt eines Passworts geht auch dieser SSH-Schlüssel, einzutragen auf dem Server in authorized_keys:'),
+        h('code', {}, state.ssh_key)),
+      state.sftp_host_key && h('p', { class: 'hint' }, `Gespeicherter Host-Key: ${state.sftp_host_key}`),
+    ], f => ({ backup: {
+      enabled: f.enabled.checked, schedule: f.schedule.value, keep: f.keep.value, encrypt: f.encrypt.checked,
+      password: backupPassword.value, local: { enabled: f.local.checked }, sftp: { enabled: f.sftp.checked, ...sftpValues() },
+    } }), [
+      button('SFTP prüfen', async () => {
+        const { host_key } = await api('backup/test', sftpValues())
+        toast(`SFTP funktioniert. Host-Key des Servers: ${host_key}`)
+      }),
+      button('Host-Key zurücksetzen', async () => {
+        if (confirm('Gespeicherten Host-Key vergessen? Nur sinnvoll, wenn der Server absichtlich neu aufgesetzt wurde.')) {
+          await api('backup/forget-host', sftpValues())
+          toast('Host-Key vergessen')
+        }
+      }, 'plain'),
+    ]),
 
     form('Quellen', [
       field('F-Droid-Repos, eines pro Zeile', h('textarea', { name: 'repos', value: s.repos.join('\n') })),
@@ -444,12 +555,13 @@ function showLogin() {
 function draw() {
   if (!state) return
   const [, page, id] = location.hash.split('/')
-  const views = { geraet: () => viewDevice(id), paketquelle: viewRepo, protokoll: viewLog, einstellungen: viewSettings }
+  const views = { geraet: () => viewDevice(id), paketquelle: viewRepo, backup: viewBackup, protokoll: viewLog, einstellungen: viewSettings }
   const link = (href, label, current) => h('a', { href, 'aria-current': current && 'page' }, label)
   const focus = document.activeElement?.id === 'search' && document.activeElement.selectionStart
   root.replaceChildren(
     h('header', {}, h('div', {}, h('a', { class: 'brand', href: '#/' }, 'App-Manager'),
       h('nav', {}, link('#/', 'Geräte', !page || page === 'geraet'), link('#/paketquelle', 'Paketquelle', page === 'paketquelle'),
+        link('#/backup', 'Backup', page === 'backup'),
         link('#/protokoll', 'Protokoll', page === 'protokoll'),
         link('#/einstellungen', 'Einstellungen', page === 'einstellungen')),
       button('Abmelden', async () => { await api('logout', {}); state = null; showLogin() }, 'plain'))),
@@ -474,5 +586,5 @@ async function poll() {
   setTimeout(poll, state?.busy || state?.queued ? 2000 : 10000)
 }
 
-window.addEventListener('hashchange', () => { filter = 'all'; search = ''; draw(); scrollTo(0, 0) })
+window.addEventListener('hashchange', () => { filter = 'all'; search = ''; backups = null; draw(); scrollTo(0, 0) })
 poll()

@@ -9,6 +9,7 @@ import http.server
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -22,7 +23,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from app_manager import core, repo, tickets, web, worker
+import paramiko
+from app_manager import backup, core, repo, tickets, web, worker
 from app_manager.settings import Settings
 
 FAKE_ADB = """#!/usr/bin/env python3
@@ -111,6 +113,68 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+class SftpFiles(paramiko.SFTPServerInterface):
+    """SFTP-Server über einem Ordner, gerade genug für den Backup-Client."""
+    root = None
+
+    def _real(self, path):
+        return self.root + self.canonicalize(path)
+
+    def _call(self, function, *args):
+        try:
+            return function(*args) or paramiko.SFTP_OK
+        except OSError as error:
+            return paramiko.SFTPServer.convert_errno(error.errno)
+
+    def stat(self, path):
+        return self._call(lambda: paramiko.SFTPAttributes.from_stat(os.stat(self._real(path))))
+
+    lstat = stat
+
+    def list_folder(self, path):
+        real = Path(self._real(path))
+        entries = []
+        for path in real.iterdir():
+            entry = paramiko.SFTPAttributes()
+            entry.filename, entry.st_size, entry.st_mode = path.name, path.stat().st_size, path.stat().st_mode
+            entries.append(entry)
+        return entries
+
+    def mkdir(self, path, attr):
+        return self._call(os.mkdir, self._real(path))
+
+    def chattr(self, path, attr):
+        return self._call(os.chmod, self._real(path), attr.st_mode)
+
+    def remove(self, path):
+        return self._call(os.remove, self._real(path))
+
+    def rename(self, old, new):
+        return self._call(os.rename, self._real(old), self._real(new))
+
+    def open(self, path, flags, attr):
+        try:
+            handle = paramiko.SFTPHandle(flags)
+            writing = flags & os.O_ACCMODE
+            fd = os.open(self._real(path), flags, 0o644)
+            handle.readfile = handle.writefile = os.fdopen(fd, "wb" if writing else "rb", 0)
+            handle.stat = lambda: self.stat(path)
+            return handle
+        except OSError as error:
+            return paramiko.SFTPServer.convert_errno(error.errno)
+
+
+class SshLogin(paramiko.ServerInterface):
+    def check_auth_password(self, user, password):
+        return paramiko.AUTH_SUCCESSFUL if (user, password) == ("nas", "sftp-geheim") else paramiko.AUTH_FAILED
+
+    def get_allowed_auths(self, user):
+        return "password,publickey"
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -193,7 +257,7 @@ class EndToEnd(unittest.TestCase):
         return w.pending
 
     def cockpit(self, **changes):
-        return {"enabled": True, "url": self.url, "key": "itw_test", "offline_days": 3, "on_rejected": True, **changes}
+        return {"enabled": True, "url": self.url, "key": "itw_test", "offline_days": 3, "on_rejected": True, "on_backup": True, **changes}
 
     def test_picks_newest_compatible_version(self):
         self.device({"a": (1, "A")})
@@ -379,6 +443,140 @@ class EndToEnd(unittest.TestCase):
         w.settings.update({"repo": {"enabled": True, "github": False}})
         self.assertEqual(codes(), [])
 
+    def sftp_server(self, port=0):
+        files = self.root / "nas"
+        files.mkdir(exist_ok=True)
+        interface = type("Files", (SftpFiles,), {"root": str(files)})
+        host_key = paramiko.RSAKey.generate(2048)
+        listener = socket.create_server(("127.0.0.1", port))
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                transport = paramiko.Transport(connection)
+                transport.add_server_key(host_key)
+                transport.set_subsystem_handler("sftp", paramiko.SFTPServer, interface)
+                try:
+                    transport.start_server(server=SshLogin())
+                except (paramiko.SSHException, EOFError):
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(listener.close)
+
+        def stop():
+            listener.shutdown(socket.SHUT_RDWR)
+            listener.close()
+        return listener.getsockname()[1], files, stop
+
+    def backup_settings(self, port, **changes):
+        return {"enabled": True, "schedule": "03:00", "keep": 2, "encrypt": True, "password": "backup-passwort",
+                "local": {"enabled": True},
+                "sftp": {"enabled": True, "host": "127.0.0.1", "port": port, "user": "nas",
+                         "password": "sftp-geheim", "path": "a/b"}, **changes}
+
+    def test_backup_to_local_and_sftp_and_restore(self):
+        port, files, stop = self.sftp_server()
+        local = self.root / "lokal"
+        local.mkdir()
+        with mock.patch.dict(os.environ, {"BACKUP_PATH": str(local)}):
+            w = self.worker(backup=self.backup_settings(port))
+        w.repo.prepare()
+        w.backup.prepare()
+        (self.data / ".android").mkdir()
+        (self.data / ".android/adbkey").write_text("adb")
+        w.repo.add(self.signed_apk("1.apk", "x.own", 1), "upload")
+        fingerprint = w.repo.fingerprint()
+        names = iter(f"app-manager_20270101-00000{i}.tar.gz" for i in range(9))
+        (local / "fremd.txt").write_text("bleibt")
+        with mock.patch.object(backup.time, "strftime", lambda _: next(names)):
+            for _ in range(3):
+                w.run_backup()
+        self.assertIsNone(w.state["backup"]["error"])
+        kept = [f"app-manager_20270101-00000{i}.tar.gz.enc" for i in (1, 2)]
+        self.assertEqual(sorted(p.name for p in local.iterdir()), [*kept, "fremd.txt"])
+        self.assertEqual(sorted(p.name for p in (files / "a/b").iterdir()), kept)
+        self.assertEqual((files / "a/b" / kept[0]).stat().st_mode & 0o777, 0o600)
+        self.assertEqual([f["name"] for f in w.backup.listing()["sftp"]["files"]], kept[::-1])
+        self.assertNotIn("sftp-geheim", json.dumps(w.settings.public()))
+
+        # Alles ändern, dann zurück
+        w.repo.remove(*w.repo.files())
+        w.settings.update({"devices": []})
+        (self.data / "repo_key.pem").write_text("kaputt")
+        for bad in (("sftp", kept[1], "falsch-falsch"), ("local", "../settings.json", ""), ("local", "x", "")):
+            with self.assertRaises(backup.BackupError):
+                w.backup.stage(*bad)
+        (local / kept[0]).write_bytes(b"Salted__" + b"x" * 50)
+        with self.assertRaises(backup.BackupError):
+            w.backup.stage("local", kept[0], "")
+        self.assertFalse(backup.apply_pending(self.data))
+        w.backup.stage("sftp", kept[1], "")
+        self.assertTrue(backup.apply_pending(self.data))
+        again = self.worker()
+        self.assertEqual(again.settings.get()["devices"][0]["name"], "t")
+        self.assertEqual([e["package"] for e in again.repo.files().values()], ["x.own"])
+        self.assertEqual(again.repo.fingerprint(), fingerprint)
+        again.repo.rebuild()  # Schlüssel ist wieder brauchbar
+        self.assertEqual((self.data / ".android/adbkey").read_text(), "adb")
+        self.assertEqual((self.data / "before-restore/repo_key.pem").read_text(), "kaputt")
+        self.assertEqual([p for p in self.data.iterdir() if p.name.startswith(("backup-", "restore"))], [])
+
+    def test_restore_survives_interruption(self):
+        pending = self.data / "restore-pending"
+        (pending / "repo").mkdir(parents=True)
+        (pending / "repo/neu").touch()
+        (pending / "settings.json").write_text("neu")
+        (pending / "manifest.json").write_text(json.dumps({"names": ["settings.json", "repo"]}))
+        (self.data / "settings.json").write_text("alt")
+        (self.data / "password").write_text("alt")
+        real, calls = Path.rename, []
+
+        def interrupted(path, target):
+            calls.append(path)
+            if len(calls) == 4:
+                raise KeyboardInterrupt
+            return real(path, target)
+
+        with mock.patch.object(Path, "rename", interrupted), self.assertRaises(KeyboardInterrupt):
+            backup.apply_pending(self.data)
+        self.assertTrue(backup.apply_pending(self.data))
+        self.assertEqual((self.data / "settings.json").read_text(), "neu")
+        self.assertTrue((self.data / "repo/neu").exists())
+        self.assertFalse((self.data / "password").exists())
+        self.assertEqual((self.data / "before-restore/settings.json").read_text(), "alt")
+
+    def test_backup_failure_creates_one_ticket_and_host_key_is_pinned(self):
+        port, files, stop = self.sftp_server()
+        with mock.patch.dict(os.environ, {"BACKUP_PATH": str(self.root / "fehlt")}):
+            w = self.worker(backup=self.backup_settings(port), tickets=self.cockpit())
+        w.backup.prepare()
+        names = iter(f"app-manager_20270101-00000{i}.tar.gz" for i in range(2))
+        with mock.patch.object(backup.time, "strftime", lambda _: next(names)):
+            for _ in range(2):
+                w.run_backup()
+        self.assertIn("nicht in den Container eingebunden", w.state["backup"]["error"])
+        self.assertEqual(len(list((files / "a/b").iterdir())), 2)  # SFTP klappt trotzdem
+        self.assertEqual([t["short"] for t in self.server.tickets], ["App-Manager: Backup fehlgeschlagen"])
+
+        config = w.settings.get()["backup"]["sftp"]
+        w.backup.check_sftp(config)
+        with self.assertRaisesRegex(backup.BackupError, "lehnt die Anmeldung ab"):
+            w.backup.check_sftp({**config, "password": "falsch"})
+        stop()
+        self.sftp_server(port)  # gleicher Server, neuer Host-Key
+        with self.assertRaisesRegex(backup.BackupError, "anderen Host-Key"):
+            w.backup.check_sftp(config)
+        w.backup.forget_host(config)
+        w.backup.check_sftp(config)
+
+        w.settings.update({"backup": self.backup_settings(port, local={"enabled": False}, password="")})
+        w.run_backup()
+        self.assertEqual((w.state["backup"]["error"], w.state["backup"]["ticket"]), (None, None))
+
     def test_ticket_connection_check(self):
         tickets.check(self.url, "itw_test")
         for url, key in ((self.url, "falsch"), (self.url + "/anders", "itw_test"), ("http://127.0.0.1:1", "x")):
@@ -391,6 +589,7 @@ class EndToEnd(unittest.TestCase):
         self.publish("a", 2)
         w = self.worker()
         w.repo.prepare()
+        w.backup.prepare()
         with mock.patch.dict(os.environ, {"APP_PASSWORD": "geheim"}):
             server = web.make_server(("127.0.0.1", 0), w.settings, w, self.data)
         for target in (server.serve_forever, w.loop):
@@ -410,7 +609,8 @@ class EndToEnd(unittest.TestCase):
 
         self.assertEqual(call("/")[0], 200)
         self.assertEqual(call("/../core.py")[0], 404)
-        for path in ("state", "settings", "run", "pair", "tickets", "tickets/test", "repo/delete"):
+        for path in ("state", "settings", "run", "pair", "tickets", "tickets/test", "repo/delete", "backup/run", "backup/list", "backup/test", "backup/restore",
+                     "backup/forget-host"):
             self.assertEqual(call(f"/api/{path}", {})[0], 401, path)
         self.assertEqual(call("/api/login", {"password": "falsch"})[0], 401)
         cookie = "am_session=99999999999.abc"
@@ -461,6 +661,8 @@ class EndToEnd(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(self.code("a"), 2)
 
+        while w.snapshot()["busy"] or w.snapshot()["queued"]:
+            time.sleep(0.1)
         good = {"name": "neu", "host": "10.0.0.2", "pair_port": "40000", "connect_port": "40001", "code": "123456"}
         self.assertEqual(call("/api/pair", {**good, "code": "654321"})[0], 502)
         self.assertIn("Root access is disabled", call("/api/pair", good)[1])

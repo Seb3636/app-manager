@@ -104,6 +104,6 @@ a.link:hover { text-decoration: underline; }
 @media (max-width: 640px) {
   .access { grid-template-columns: 1fr; }
   .row.head .main { flex: 1; }
-  nav { gap: 14px; }
-  nav a { font-size: 14px; }
+  nav { gap: 11px; overflow-x: auto; scrollbar-width: none; }
+  nav a { font-size: 13.5px; letter-spacing: -.01em; }
 }

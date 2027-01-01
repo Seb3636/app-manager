@@ -68,6 +68,33 @@ verloren, müssen alle Handys die Quelle neu hinzufügen, also **das Volume sich
 Läuft auch die Verwaltung über den Proxy, muss er für große APKs entsprechende Uploads erlauben
 (bei nginx `client_max_body_size`).
 
+## Backup
+
+Unter Einstellungen > Backup stehen Zeitplan, Aufbewahrung und Ziele. Gesichert werden Einstellungen,
+Passwörter, ADB-Schlüssel und die Paketquelle samt APKs und Signaturschlüssel, nicht aber der Cache.
+
+- **Lokaler Ordner:** landet auf dem Host in `./backup`, ein anderer Ordner geht über `BACKUP_DIR` in `.env`.
+- **SFTP:** Anmeldung mit Passwort oder mit dem SSH-Schlüssel, den die Einstellungen anzeigen. Der Host-Key
+  des Servers wird beim ersten Verbinden gespeichert und muss danach gleich bleiben.
+
+Gelöscht werden nur ältere Dateien, die wie Backups des App-Managers heißen. Mehrere App-Manager brauchen
+deshalb getrennte Ordner. Schlägt ein Backup fehl, entsteht auf Wunsch ein Ticket im Cockpit.
+
+Backups enthalten die Zugangsdaten im Klartext, außer "Verschlüsseln" ist an. Das Backup-Passwort
+getrennt aufbewahren, es steckt sonst nur im Backup selbst.
+
+**Wiederherstellen:** unter Backup den gewünschten Stand wählen. Der App-Manager startet neu und spielt
+ihn ein; der vorherige Stand bleibt einmal im Volume unter `before-restore`. Nach einem Totalausfall den
+Container neu aufsetzen, das Ziel in den Einstellungen eintragen und dort wiederherstellen. Der SSH-Schlüssel
+ist dann ein neuer, also am Server eintragen oder das Passwort verwenden. Ohne gesetztes `APP_PASSWORD`
+gilt danach wieder das Anmeldepasswort aus dem Backup.
+
+Von Hand lässt sich ein verschlüsseltes Backup so öffnen, openssl fragt nach dem Passwort:
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in DATEI.tar.gz.enc -out backup.tar.gz
+```
+
 ## Was aktualisiert wird
 
 - Selbst installierte Apps, die in einem der Repos oder unter den GitHub-Apps stehen.
@@ -99,13 +126,14 @@ Eine App, die gerade benutzt wird, schließt sich beim Update. Lehnt Android ein
 app_manager/core.py      Quellen, ADB, Kopplung
 app_manager/worker.py    Zeitplan, Prüfen und Installieren
 app_manager/repo.py      Eigene Paketquelle mit signiertem Index
+app_manager/backup.py    Sichern und Wiederherstellen
 app_manager/tickets.py   Ticket-API des Cockpits
 app_manager/settings.py  Einstellungen (/data/settings.json)
 app_manager/web.py       Anmeldung und JSON-API
 app_manager/static/      Oberfläche, ohne Build-Schritt
 ```
 
-Tests, ohne Gerät (gebraucht werden nur Python und openssl):
+Tests, ohne Gerät (gebraucht werden Python, openssl und paramiko):
 
 ```bash
 python3 -m unittest discover -s tests
