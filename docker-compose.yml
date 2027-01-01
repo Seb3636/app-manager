@@ -5,12 +5,15 @@ services:
     container_name: app-manager
     restart: unless-stopped
     init: true
+    ports:
+      - 8096:8096
     environment:
       TZ: Europe/Berlin
+      # Leer: Beim ersten Start wird ein Passwort erzeugt und ins Log geschrieben (Wert in .env)
+      APP_PASSWORD: ${APP_PASSWORD:-}
       # Optional, hebt das GitHub-Limit von 60 Abfragen pro Stunde an (Wert in .env)
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     volumes:
-      - ./config.yml:/config/config.yml:ro
       - data:/data
 
 volumes:

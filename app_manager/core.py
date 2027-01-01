@@ -1,8 +1,5 @@
-#!/usr/bin/env python3
-"""Hält Apps auf LineageOS-Geräten per ADB aktuell (F-Droid-Repos und GitHub-Releases)."""
+"""Quellen (F-Droid-Repos, GitHub-Releases) und Geräte (ADB)."""
 
-import argparse
-import datetime as dt
 import gzip
 import hashlib
 import io
@@ -10,9 +7,7 @@ import json
 import logging
 import os
 import re
-import signal
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.parse
@@ -21,13 +16,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
-
 log = logging.getLogger("app-manager")
-
-DAY = 86400
-SIGNER_RETRY = 30 * DAY  # App ist mit einem anderen Schlüssel signiert
-FAILURE_RETRY = 7 * DAY  # Gerät hat genau diese APK abgelehnt
 
 
 class DeviceError(Exception):
@@ -36,69 +25,6 @@ class DeviceError(Exception):
 
 class InstallError(Exception):
     """Android hat die APK abgelehnt."""
-
-
-# --- Konfiguration -----------------------------------------------------------
-
-
-@dataclass
-class Config:
-    devices: list
-    repos: list
-    github: list
-    exclude: set
-    include: set
-    schedule: str
-    retry_minutes: int
-    run_on_start: bool
-    dry_run: bool
-
-
-def load_config(path):
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    known = set(Config.__dataclass_fields__)
-    unknown = set(raw) - known
-    if unknown:
-        raise ValueError(f"Unbekannte Einträge: {', '.join(sorted(map(str, unknown)))}")
-
-    devices = raw.get("devices") or []
-    if not devices:
-        raise ValueError("Unter 'devices' ist kein Gerät eingetragen")
-    for device in devices:
-        if not isinstance(device, dict) or not device.get("name") or not device.get("address"):
-            raise ValueError("Jedes Gerät braucht 'name' und 'address'")
-        if ":" not in device["address"]:
-            device["address"] += ":5555"
-    if len({d["name"] for d in devices}) != len(devices):
-        raise ValueError("Gerätenamen müssen eindeutig sein")
-
-    github = raw.get("github") or []
-    for app in github:
-        if not isinstance(app, dict) or not app.get("package") or not app.get("repo"):
-            raise ValueError("Jeder GitHub-Eintrag braucht 'package' und 'repo'")
-        re.compile(app.get("asset", ""))
-
-    # YAML 1.1 liest ein unquotiertes 04:00 als Text, 14:00 aber als Zahl (840).
-    schedule = raw.get("schedule", "04:00")
-    if isinstance(schedule, int):
-        schedule = f"{schedule // 60:02d}:{schedule % 60:02d}"
-    dt.datetime.strptime(schedule, "%H:%M")
-
-    retry_minutes = int(raw.get("retry_minutes", 30))
-    if retry_minutes < 1:
-        raise ValueError("'retry_minutes' muss mindestens 1 sein")
-
-    return Config(
-        devices=devices,
-        repos=[url.rstrip("/") for url in raw.get("repos") or []],
-        github=github,
-        exclude=set(raw.get("exclude") or []),
-        include=set(raw.get("include") or []),
-        schedule=schedule,
-        retry_minutes=retry_minutes,
-        run_on_start=bool(raw.get("run_on_start", True)),
-        dry_run=bool(raw.get("dry_run", False)),
-    )
 
 
 # --- Dateien und Downloads ---------------------------------------------------
@@ -163,10 +89,16 @@ class Candidate:
         )
 
 
+def app_name(metadata):
+    names = (metadata or {}).get("name") or {}
+    return names.get("de") or names.get("de-DE") or names.get("en-US") or next(iter(names.values()), "")
+
+
 def parse_index(repo, index):
-    """Index v2 auf das Nötige eindampfen: {Paketname: [Candidate als dict]}"""
+    """Index v2 auf das Nötige eindampfen: {Paketname: {name, versions: [Candidate als dict]}}"""
     apps = {}
     for package, data in index.get("packages", {}).items():
+        versions = []
         for version in data.get("versions", {}).values():
             file, manifest = version["file"], version["manifest"]
             # releaseChannels ist nur bei Beta-Versionen gesetzt.
@@ -174,7 +106,7 @@ def parse_index(repo, index):
                 continue
             sdk = manifest.get("usesSdk") or {}
             signers = (manifest.get("signer") or {}).get("sha256") or [repo]
-            apps.setdefault(package, []).append(
+            versions.append(
                 {
                     "package": package,
                     "version_code": manifest["versionCode"],
@@ -187,7 +119,12 @@ def parse_index(repo, index):
                     "abis": manifest.get("nativecode") or [],
                 }
             )
+        if versions:
+            apps[package] = {"name": app_name(data.get("metadata")), "versions": versions}
     return apps
+
+
+CACHE_FORMAT = 2  # erhöhen, wenn parse_index etwas anderes liefert
 
 
 def load_repo(repo, cache_dir):
@@ -197,13 +134,13 @@ def load_repo(repo, cache_dir):
 
     cache_file = cache_dir / (hashlib.sha256(repo.encode()).hexdigest()[:16] + ".json")
     cached = read_json(cache_file, {})
-    if cached.get("sha256") != entry["sha256"]:
+    if (cached.get("format"), cached.get("sha256")) != (CACHE_FORMAT, entry["sha256"]):
         log.info("Lade Index von %s", repo)
         with tempfile.NamedTemporaryFile(dir=cache_dir) as tmp:
             download(repo + entry["name"], tmp.name, entry["sha256"])
             with open(tmp.name, encoding="utf-8") as index:
                 apps = parse_index(repo, json.load(index))
-        cached = {"sha256": entry["sha256"], "apps": apps}
+        cached = {"format": CACHE_FORMAT, "sha256": entry["sha256"], "apps": apps}
         write_json(cache_file, cached)
     return cached["apps"]
 
@@ -253,29 +190,39 @@ def inspect_apk(path):
 
 
 class Sources:
-    def __init__(self, config, data_dir):
+    def __init__(self, repos, github, data_dir):
         self.cache_dir = data_dir / "cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.github_apps = {app["package"]: app for app in config.github}
+        self.github_apps = {app["package"]: app for app in github}
         self.github_api = os.environ.get("GITHUB_API", "https://api.github.com")
         self.releases = {}
         self.repos = []
-        self.complete = True
-        for repo in config.repos:
+        self.errors = {}
+        for repo in repos:
             try:
                 self.repos.append(load_repo(repo, self.cache_dir))
             except Exception as error:
-                self.complete = False
+                self.errors[repo] = str(error)
                 log.error("Repo %s nicht lesbar: %s", repo, error)
 
     def covers(self, package):
         return package in self.github_apps or any(package in repo for repo in self.repos)
 
+    def name(self, package):
+        return next((r[package]["name"] for r in self.repos if package in r and r[package]["name"]), "")
+
+    def version_name(self, package, code):
+        for repo in self.repos:
+            for version in repo.get(package, {}).get("versions", []):
+                if version["version_code"] == code:
+                    return version["version_name"]
+        return ""
+
     def candidates(self, package, device):
         if package in self.github_apps:
-            candidate = self._github(self.github_apps[package], device)
-            return [candidate] if candidate else []
-        return [Candidate(**c) for repo in self.repos for c in repo.get(package, [])]
+            return [self._github(self.github_apps[package], device)]
+        return [Candidate(**c) for repo in self.repos
+                for c in repo.get(package, {}).get("versions", [])]
 
     def _release(self, app):
         key = (app["repo"], bool(app.get("prerelease")))
@@ -293,8 +240,7 @@ class Sources:
     def _github(self, app, device):
         asset = choose_asset(self._release(app).get("assets", []), app.get("asset", ""), device.abis)
         if not asset:
-            log.warning("%s: keine passende APK im Release von %s", app["package"], app["repo"])
-            return None
+            raise ValueError(f"Keine passende APK im Release von {app['repo']}")
         digest = asset.get("digest") or ""
         sha256 = digest.removeprefix("sha256:") if digest.startswith("sha256:") else ""
 
@@ -337,8 +283,10 @@ class Device:
         if state.stdout.strip() != "device":
             detail = (state.stderr.strip() or connect.stdout.strip()).splitlines()
             if any("unauthorized" in line for line in detail):
-                raise DeviceError("nicht freigegeben, bitte USB-Debugging am Gerät bestätigen")
-            raise DeviceError(detail[0] if detail else "nicht erreichbar")
+                raise DeviceError("Nicht freigegeben, bitte USB-Debugging am Gerät bestätigen")
+            if not detail or any("not found" in line for line in detail):
+                raise DeviceError(f"Keine Verbindung zu {address}")
+            raise DeviceError(detail[0])
         self.sdk = int(self.shell("getprop", "ro.build.version.sdk"))
         self.abis = self.shell("getprop", "ro.product.cpu.abilist").split(",")
 
@@ -373,31 +321,6 @@ class Device:
         raise DeviceError(output.strip() or "adb install fehlgeschlagen")
 
 
-# --- Ablauf ------------------------------------------------------------------
-
-
-class Failures:
-    """Merkt sich abgelehnte APKs, damit sie nicht jede Nacht neu geladen werden."""
-
-    def __init__(self, path):
-        self.path = path
-        now = time.time()
-        self.until = {k: t for k, t in read_json(path, {}).items() if t > now}
-
-    def blocked(self, device, candidate):
-        prefix = f"{device.name}|{candidate.package}|"
-        return prefix + candidate.signer in self.until or prefix + candidate.key in self.until
-
-    def add(self, device, candidate, message):
-        if "INSUFFICIENT_STORAGE" in message:
-            return
-        wrong_signer = "UPDATE_INCOMPATIBLE" in message
-        key = candidate.signer if wrong_signer else candidate.key
-        retry = SIGNER_RETRY if wrong_signer else FAILURE_RETRY
-        self.until[f"{device.name}|{candidate.package}|{key}"] = time.time() + retry
-        write_json(self.path, self.until)
-
-
 def best_per_signer(candidates, installed, device):
     """Neueste passende Version je Signaturschlüssel, neueste zuerst."""
     best = {}
@@ -412,119 +335,32 @@ def best_per_signer(candidates, installed, device):
     return list(best.values())
 
 
-def update_app(device, package, installed, sources, failures, data_dir, dry_run):
-    """Liefert 'updated', 'failed' oder None (nichts zu tun)."""
-    candidates = [
-        c for c in best_per_signer(sources.candidates(package, device), installed, device)
-        if not failures.blocked(device, c)
-    ]
-    for candidate in candidates:
-        label = f"{package} {installed} -> {candidate.version_code} ({candidate.version_name})"
-        if dry_run:
-            log.info("[%s] Update verfügbar: %s", device.name, label)
-            return None
-        with tempfile.NamedTemporaryFile(dir=data_dir / "cache", suffix=".apk") as tmp:
-            download(candidate.url, tmp.name, candidate.sha256)
-            try:
-                device.install(tmp.name)
-            except InstallError as error:
-                failures.add(device, candidate, str(error))
-                log.warning("[%s] %s abgelehnt: %s", device.name, label, error)
-                continue  # eventuell passt die Signatur einer anderen Quelle
-        log.info("[%s] Aktualisiert: %s", device.name, label)
-        return "updated"
-    return "failed" if candidates else None
+# --- Kopplung ----------------------------------------------------------------
 
 
-def update_device(entry, config, sources, failures, data_dir):
-    """Liefert True, wenn das Gerät vollständig abgearbeitet wurde."""
-    name = entry["name"]
-    counts = {"updated": 0, "failed": 0}
-    complete = sources.complete
-    try:
-        device = Device(name, entry["address"])
-        packages = device.packages(config.include)
-        for package in sorted(set(packages) - config.exclude):
-            try:
-                result = update_app(
-                    device, package, packages[package], sources, failures, data_dir, config.dry_run
-                )
-            except DeviceError:
-                raise
-            except Exception as error:
-                log.error("[%s] %s: %s", name, package, error)
-                result, complete = "failed", False
-            if result:
-                counts[result] += 1
-    except DeviceError as error:
-        log.warning("[%s] %s", name, error)
-        return False
-    uncovered = sorted(p for p in packages if p not in config.exclude and not sources.covers(p))
-    if uncovered and sources.complete:
-        log.info("[%s] Ohne Quelle: %s", name, ", ".join(uncovered))
-    log.info(
-        "[%s] Fertig: %d Apps geprüft, %d aktualisiert, %d fehlgeschlagen",
-        name, len(packages), counts["updated"], counts["failed"],
-    )
-    return complete
+def _adb_ok(*args, expect=None):
+    result = adb(*args)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode or (expect and not re.search(expect, output)):
+        raise DeviceError(output or f"adb {args[0]} fehlgeschlagen")
+    return output
 
 
-def run(config, data_dir, devices):
-    """Ein Durchlauf; liefert die Geräte, die noch einmal versucht werden müssen."""
-    sources = Sources(config, data_dir)
-    failures = Failures(data_dir / "failures.json")
-    return [d for d in devices if not update_device(d, config, sources, failures, data_dir)]
-
-
-def next_run(schedule, now):
-    hour, minute = map(int, schedule.split(":"))
-    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    return target if target > now else target + dt.timedelta(days=1)
-
-
-def serve(config, data_dir):
-    pending = config.devices if config.run_on_start else []
-    while True:
-        # Vor dem Lauf berechnen, damit ein langer Lauf den nächsten Termin nicht verschluckt.
-        due = next_run(config.schedule, dt.datetime.now())
-        while True:
-            if pending:
-                pending = run(config, data_dir, pending)
-            now = dt.datetime.now()
-            if now >= due:
-                break
-            wake = due
-            if pending:
-                wake = min(due, now + dt.timedelta(minutes=config.retry_minutes))
-                log.info("Neuer Versuch um %s: %s", f"{wake:%H:%M}", ", ".join(d["name"] for d in pending))
-            else:
-                log.info("Nächster Lauf: %s", f"{due:%d.%m.%Y %H:%M}")
-            while (left := (wake - dt.datetime.now()).total_seconds()) > 0:
-                time.sleep(min(left, 60))
-        pending = config.devices
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true", help="einmal ausführen und beenden")
-    parser.add_argument("--dry-run", action="store_true", help="Updates nur anzeigen")
-    parser.add_argument("--config", default=os.environ.get("CONFIG", "/config/config.yml"))
-    parser.add_argument("--data", default=os.environ.get("DATA", "/data"), type=Path)
-    args = parser.parse_args()
-
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-
-    try:
-        config = load_config(args.config)
-    except (OSError, ValueError, TypeError, re.error, yaml.YAMLError) as error:
-        sys.exit(f"Konfiguration {args.config} ungültig: {error}")
-    config.dry_run |= args.dry_run
-
-    if args.once:
-        sys.exit(1 if run(config, args.data, config.devices) else 0)
-    serve(config, args.data)
-
-
-if __name__ == "__main__":
-    main()
+def pair(host, pair_port, code, connect_port):
+    """Koppelt per WLAN-Debugging und setzt den festen ADB-Port 5555."""
+    target = f"{host}:{connect_port}"
+    _adb_ok("pair", f"{host}:{pair_port}", code, expect="Successfully paired")
+    _adb_ok("connect", target, expect=r"^(already )?connected to")
+    _adb_ok("-s", target, "root", expect=r"restarting adbd as root|already running as root")
+    # adbd startet neu, die Verbindung bricht dabei ab.
+    for _ in range(10):
+        time.sleep(1)
+        adb("connect", target)
+        if adb("-s", target, "shell", "id", "-u").stdout.strip() == "0":
+            break
+    else:
+        raise DeviceError("Nach 'adb root' keine Root-Verbindung. Ist 'Rooted debugging' eingeschaltet?")
+    _adb_ok("-s", target, "shell", "setprop", "persist.adb.tcp.port", "5555")
+    if adb("-s", target, "shell", "getprop", "persist.adb.tcp.port").stdout.strip() != "5555":
+        raise DeviceError("Der feste Port ließ sich nicht setzen")
+    adb("-s", target, "reboot")
