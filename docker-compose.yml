@@ -1,0 +1,17 @@
+services:
+  app-manager:
+    build: .
+    image: app-manager
+    container_name: app-manager
+    restart: unless-stopped
+    init: true
+    environment:
+      TZ: Europe/Berlin
+      # Optional, hebt das GitHub-Limit von 60 Abfragen pro Stunde an (Wert in .env)
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    volumes:
+      - ./config.yml:/config/config.yml:ro
+      - data:/data
+
+volumes:
+  data:
