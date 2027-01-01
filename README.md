@@ -3,7 +3,8 @@
 Docker-Container mit Weboberfläche, der die Apps auf LineageOS-Geräten im lokalen Netz aktuell hält.
 Er verbindet sich einmal täglich per ADB mit jedem Gerät, vergleicht die installierten Apps mit
 F-Droid-Repos und GitHub-Releases und installiert neuere Versionen ohne Rückfrage am Gerät.
-Bei Problemen legt er auf Wunsch ein Ticket im Cockpit (IT-Manager) an.
+Bei Problemen legt er auf Wunsch ein Ticket im Cockpit (IT-Manager) an. Außerdem ist er selbst eine
+F-Droid-Paketquelle für eigene Apps.
 
 ## Start
 
@@ -46,6 +47,27 @@ Geräteseite anlegen. Die Schnittstelle des Cockpits kann nur anlegen: Erledigt 
 auch wenn das Problem inzwischen behoben ist. Sie nimmt höchstens 10 Tickets pro Stunde an; was nicht
 durchkommt, versucht der nächste Lauf erneut.
 
+## Eigene F-Droid-Paketquelle
+
+Unter **Paketquelle** lassen sich eigene APKs hochladen. Apps aus GitHub-Releases (Einstellungen >
+Quellen) kommen auf Wunsch automatisch dazu, jeweils mit dem neuesten Release. Handys können die Quelle
+in F-Droid hinzufügen; der App-Manager selbst nutzt sie auch für die Updates per ADB.
+
+1. Im Reverse Proxy eine HTTPS-Adresse auf Port 8096 leiten. Es genügt der Pfad `/fdroid/repo/`, dann
+   bleibt die Verwaltung im eigenen Netz. HTTPS ist Pflicht, die F-Droid-App verweigert HTTP.
+2. Unter Einstellungen > Eigene Paketquelle diese Adresse eintragen, nach Bedarf mit Passwort.
+3. Unter Paketquelle den QR-Code mit dem Handy scannen oder den Link in F-Droid einfügen.
+
+Ohne Passwort kann jeder, der die Adresse erreicht, die Apps herunterladen. Mit Passwort meldet sich
+F-Droid als Benutzer `fdroid` an; der Proxy muss den `Authorization`-Header durchlassen.
+
+Die Quelle liefert nur das Indexformat v2. F-Droid und andere Clients müssen es unterstützen; ganz alte
+Versionen kennen nur v1. Der Index ist mit einem eigenen Schlüssel im Volume `data` signiert. Geht er
+verloren, müssen alle Handys die Quelle neu hinzufügen, also **das Volume sichern**.
+
+Läuft auch die Verwaltung über den Proxy, muss er für große APKs entsprechende Uploads erlauben
+(bei nginx `client_max_body_size`).
+
 ## Was aktualisiert wird
 
 - Selbst installierte Apps, die in einem der Repos oder unter den GitHub-Apps stehen.
@@ -66,7 +88,7 @@ Eine App, die gerade benutzt wird, schließt sich beim Update. Lehnt Android ein
 - Port 5555 der Geräte ist im ganzen WLAN erreichbar. Zugriff bekommt nur, wessen Schlüssel am Gerät
   bestätigt wurde. In fremden Netzen ist der Port trotzdem offen; wer das nicht will, schaltet
   USB-Debugging unterwegs aus.
-- Das Volume `data` enthält ADB-Schlüssel, Passwort und API-Key im Klartext.
+- Das Volume `data` enthält ADB-Schlüssel, Passwörter, API-Key und den Schlüssel der Paketquelle im Klartext.
 - Downloads werden gegen die Prüfsumme der Quelle geprüft, sofern sie eine nennt. Die Signatur des
   Repo-Index selbst wird nicht geprüft. Den Schutz liefert Android: Ein Update wird nur angenommen,
   wenn es mit demselben Schlüssel signiert ist wie die installierte App.
@@ -76,13 +98,14 @@ Eine App, die gerade benutzt wird, schließt sich beim Update. Lehnt Android ein
 ```
 app_manager/core.py      Quellen, ADB, Kopplung
 app_manager/worker.py    Zeitplan, Prüfen und Installieren
+app_manager/repo.py      Eigene Paketquelle mit signiertem Index
 app_manager/tickets.py   Ticket-API des Cockpits
 app_manager/settings.py  Einstellungen (/data/settings.json)
 app_manager/web.py       Anmeldung und JSON-API
 app_manager/static/      Oberfläche, ohne Build-Schritt
 ```
 
-Tests, ohne Gerät und ohne Zusatzpakete:
+Tests, ohne Gerät (gebraucht werden nur Python und openssl):
 
 ```bash
 python3 -m unittest discover -s tests

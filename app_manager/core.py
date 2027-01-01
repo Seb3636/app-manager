@@ -169,17 +169,21 @@ def choose_asset(assets, pattern, device_abis):
     return None
 
 
-def inspect_apk(path):
+def aapt_badging(path):
     result = subprocess.run(
         ["aapt", "dump", "badging", str(path)], capture_output=True, text=True, errors="replace"
     )
-    found = re.search(
-        r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']*)'", result.stdout, re.M
-    )
-    if not found:
-        raise ValueError(f"APK nicht lesbar: {result.stderr.strip()}")
-    sdk = re.search(r"^sdkVersion:'(\d+)'", result.stdout, re.M)
-    native = re.search(r"^native-code: (.*)$", result.stdout, re.M)
+    # Der Rückgabewert taugt nicht: aapt meldet auch bei brauchbarer Ausgabe manchmal Fehler.
+    if not re.search(r"^package: name='[^']+' versionCode='\d+' versionName='", result.stdout, re.M):
+        raise ValueError("Die Datei ist keine lesbare APK")
+    return result.stdout
+
+
+def inspect_apk(path):
+    badging = aapt_badging(path)
+    found = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']*)'", badging, re.M)
+    sdk = re.search(r"^sdkVersion:'(\d+)'", badging, re.M)
+    native = re.search(r"^native-code: (.*)$", badging, re.M)
     return {
         "package": found[1],
         "version_code": int(found[2]),
@@ -190,13 +194,13 @@ def inspect_apk(path):
 
 
 class Sources:
-    def __init__(self, repos, github, data_dir):
+    def __init__(self, repos, github, data_dir, own=None):
         self.cache_dir = data_dir / "cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.github_apps = {app["package"]: app for app in github}
         self.github_api = os.environ.get("GITHUB_API", "https://api.github.com")
         self.releases = {}
-        self.repos = []
+        self.repos = [own] if own else []
         self.errors = {}
         for repo in repos:
             try:
@@ -224,7 +228,7 @@ class Sources:
         return [Candidate(**c) for repo in self.repos
                 for c in repo.get(package, {}).get("versions", [])]
 
-    def _release(self, app):
+    def release(self, app):
         key = (app["repo"], bool(app.get("prerelease")))
         if key not in self.releases:
             headers = {"Accept": "application/vnd.github+json"}
@@ -238,7 +242,7 @@ class Sources:
         return self.releases[key]
 
     def _github(self, app, device):
-        asset = choose_asset(self._release(app).get("assets", []), app.get("asset", ""), device.abis)
+        asset = choose_asset(self.release(app).get("assets", []), app.get("asset", ""), device.abis)
         if not asset:
             raise ValueError(f"Keine passende APK im Release von {app['repo']}")
         digest = asset.get("digest") or ""

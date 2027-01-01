@@ -1,5 +1,6 @@
 """Ende-zu-Ende mit nachgebautem adb/aapt und lokalem HTTP-Server."""
 
+import base64
 import datetime as dt
 import functools
 import gzip
@@ -11,6 +12,7 @@ import os
 import sys
 import tempfile
 import threading
+import subprocess
 import time
 import unittest
 import urllib.error
@@ -20,12 +22,16 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from app_manager import core, tickets, web, worker
+from app_manager import core, repo, tickets, web, worker
 from app_manager.settings import Settings
 
 FAKE_ADB = """#!/usr/bin/env python3
 import json, os, sys
 state_file = os.environ["FAKE_STATE"]
+def save():
+    tmp = f"{state_file}.{os.getpid()}"
+    json.dump(s, open(tmp, "w"))
+    os.replace(tmp, state_file)
 s = json.load(open(state_file))
 a = sys.argv[1:]
 if a[0] == "disconnect": sys.exit(0)
@@ -38,9 +44,9 @@ if a[0] == "get-state":
     if s["online"]: print("device")
     else: sys.exit("error: device offline")
 elif a[0] == "root": print("restarting adbd as root" if s.get("rooted") else "ADB Root access is disabled by system setting")
-elif a[0] == "reboot": s["rebooted"] = True; json.dump(s, open(state_file, "w"))
+elif a[0] == "reboot": s["rebooted"] = True; save()
 elif a[1] == "id": print("0" if s.get("rooted") else "2000")
-elif a[1] == "setprop": s["port"] = a[3]; json.dump(s, open(state_file, "w"))
+elif a[1] == "setprop": s["port"] = a[3]; save()
 elif a[1] == "getprop" and a[2] == "persist.adb.tcp.port": print(s.get("port", ""))
 elif a[1] == "getprop":
     print({"ro.build.version.sdk": "34", "ro.product.cpu.abilist": "arm64-v8a,armeabi-v7a"}[a[2]])
@@ -48,21 +54,24 @@ elif a[1] == "pm":
     for p, v in s["packages"].items():
         if "-3" not in a or p not in s["system"]: print(f"package:{p} versionCode:{v['code']}")
 elif a[0] == "install":
-    apk = json.load(open(a[-1]))
+    import zipfile
+    apk = json.loads(zipfile.ZipFile(a[-1]).read("app.json")) if zipfile.is_zipfile(a[-1]) else json.load(open(a[-1]))
     s["attempts"].append(apk["code"])
     old = s["packages"][apk["package"]]
     ok = old["signer"] == apk["signer"]
     if ok: old["code"] = apk["code"]
-    json.dump(s, open(state_file, "w"))
+    save()
     if not ok: sys.exit("adb: failed to install x.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]")
     print("Performing Streamed Install\\nSuccess")
 """
 
 FAKE_AAPT = """#!/usr/bin/env python3
-import json, sys
-a = json.load(open(sys.argv[3]))
+import json, sys, zipfile
+p = sys.argv[3]
+a = json.loads(zipfile.ZipFile(p).read("app.json")) if zipfile.is_zipfile(p) else json.load(open(p))
 print(f"package: name='{a['package']}' versionCode='{a['code']}' versionName='1' x='y'")
-print("sdkVersion:'21'")
+print("sdkVersion:'21'\\ntargetSdkVersion:'35'\\nuses-permission: name='android.permission.INTERNET'")
+print(f"application-label:'App {a['package']}'\\napplication-icon-160:'icon.png' \\nnative-code: 'arm64-v8a'")
 """
 
 
@@ -130,6 +139,9 @@ class EndToEnd(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.versions = {}
+        bits = mock.patch.object(repo.Repo, "key_bits", 2048)  # schneller
+        bits.start()
+        self.addCleanup(bits.stop)
 
     def device(self, packages, system=(), online=True):
         self.state_file.write_text(json.dumps({
@@ -286,6 +298,87 @@ class EndToEnd(unittest.TestCase):
         self.assertFalse(self.run_once(github=[{"package": "x.g", "repo": "o/r"}]))
         self.assertEqual(self.code("x.g"), 7)
 
+    def signed_apk(self, name, package, code, icon=True):
+        """Eine nach altem Schema signierte APK; der Repo-Schlüssel dient als App-Schlüssel."""
+        path = self.root / name
+        app = json.dumps({"package": package, "code": code, "signer": "A"}).encode()
+        repo.signed_jar(path, "app.json", app, self.data / "repo_key.pem", self.data / "repo_cert.pem")
+        if icon:
+            with zipfile.ZipFile(path, "a") as apk:
+                apk.writestr("icon.png", b"bild")
+        return path
+
+    def test_repo_index_is_signed_and_used_for_devices(self):
+        self.device({"x.own": (1, "A")})
+        self.publish("x.other", 1)
+        w = self.worker()
+        w.repo.prepare()
+        fingerprint = w.repo.fingerprint()
+        before = w.repo.meta["timestamp"]
+        w.repo.add(self.signed_apk("1.apk", "x.own", 1), "upload")
+        w.repo.add(self.signed_apk("2.apk", "x.own", 2), "upload")
+        with self.assertRaisesRegex(ValueError, "schon in der Paketquelle"):
+            w.repo.add(self.signed_apk("2b.apk", "x.own", 2), "upload")
+        plain = self.root / "plain.apk"
+        with zipfile.ZipFile(plain, "w") as apk:
+            apk.writestr("app.json", json.dumps({"package": "x.y", "code": 1}))
+        with self.assertRaisesRegex(ValueError, "nicht signiert"):
+            w.repo.add(plain, "upload")
+
+        directory = self.data / "repo"
+        with zipfile.ZipFile(directory / "entry.jar") as jar:
+            entry = json.loads(jar.read("entry.json"))
+            jar.extractall(self.root / "jar")
+        meta = self.root / "jar/META-INF"
+        subprocess.run(["openssl", "smime", "-verify", "-inform", "DER", "-in", meta / "REPO.RSA", "-content",
+                        meta / "REPO.SF", "-binary", "-noverify"], check=True, capture_output=True)
+        index_file = (directory / "index-v2.json").read_bytes()
+        self.assertEqual(entry["index"]["sha256"], hashlib.sha256(index_file).hexdigest())
+        self.assertGreater(entry["timestamp"], before)
+        package = json.loads(index_file)["packages"]["x.own"]
+        self.assertEqual([v["manifest"]["versionCode"] for v in package["versions"].values()], [2, 1])
+        self.assertEqual(package["metadata"]["preferredSigner"], fingerprint)
+        self.assertEqual(package["metadata"]["name"], {"en-US": "App x.own"})
+        icon = package["metadata"]["icon"]["en-US"]["name"]
+        self.assertEqual((directory / icon[1:]).read_bytes(), b"bild")
+
+        self.run_once()  # neuer Worker, also auch ein Neustart: Bestand und Schlüssel bleiben
+        self.assertEqual(self.code("x.own"), 2)
+        again = self.worker().repo
+        self.assertEqual(again.fingerprint(), fingerprint)
+        again.remove(*again.files())
+        self.assertEqual([p.name for p in directory.glob("*.apk")] + [p.name for p in directory.glob("icon*")], [])
+
+    def test_repo_mirrors_latest_github_release(self):
+        w = self.worker(repos=[], github=[{"package": "x.g", "repo": "o/r"}])
+        w.repo.prepare()
+        release = self.www / "repos/o/r/releases"
+        release.mkdir(parents=True)
+
+        def publish(code):
+            self.signed_apk("g.apk", "x.g", code).rename(self.www / f"g{code}.apk")
+            self.signed_apk("o.apk", "x.fremd", code).rename(self.www / f"o{code}.apk")
+            (release / "latest").write_text(json.dumps({"assets": [
+                {"id": f"{n}{code}", "name": f"{n}{code}.apk", "browser_download_url": f"{self.url}/{n}{code}.apk"}
+                for n in "go"]}))
+
+        def codes():
+            w.run({"devices": None, "install": False, "packages": None, "scheduled": True})
+            return [(e["package"], e["manifest"]["versionCode"]) for e in w.repo.files().values()]
+
+        publish(1)
+        self.assertEqual(codes(), [("x.g", 1)])
+        self.assertEqual(len(w.repo.meta["skipped"]), 1)
+        timestamp = w.repo.meta["timestamp"]
+        self.assertEqual(codes(), [("x.g", 1)])
+        self.assertEqual(w.repo.meta["timestamp"], timestamp)  # nichts Neues, kein neuer Index
+        publish(2)
+        self.assertEqual(codes(), [("x.g", 2)])
+        (release / "latest").unlink()
+        self.assertEqual(codes(), [("x.g", 2)])  # GitHub-Ausfall löscht nichts
+        w.settings.update({"repo": {"enabled": True, "github": False}})
+        self.assertEqual(codes(), [])
+
     def test_ticket_connection_check(self):
         tickets.check(self.url, "itw_test")
         for url, key in ((self.url, "falsch"), (self.url + "/anders", "itw_test"), ("http://127.0.0.1:1", "x")):
@@ -297,6 +390,7 @@ class EndToEnd(unittest.TestCase):
         self.device({"a": (1, "A")})
         self.publish("a", 2)
         w = self.worker()
+        w.repo.prepare()
         with mock.patch.dict(os.environ, {"APP_PASSWORD": "geheim"}):
             server = web.make_server(("127.0.0.1", 0), w.settings, w, self.data)
         for target in (server.serve_forever, w.loop):
@@ -305,18 +399,18 @@ class EndToEnd(unittest.TestCase):
         self.addCleanup(server.shutdown)
         base, cookie = f"http://127.0.0.1:{server.server_port}", ""
 
-        def call(path, data=None, content_type="application/json"):
-            body = None if data is None else json.dumps(data).encode()
-            request = urllib.request.Request(base + path, body, {"Content-Type": content_type, "Cookie": cookie})
+        def call(path, data=None, content_type="application/json", **headers):
+            body = data if data is None or isinstance(data, bytes) else json.dumps(data).encode()
+            request = urllib.request.Request(base + path, body, {"Content-Type": content_type, "Cookie": cookie, **headers})
             try:
                 with urllib.request.urlopen(request) as response:
-                    return response.status, response.read().decode(), response.headers
+                    return response.status, response.read().decode(errors="replace"), response.headers
             except urllib.error.HTTPError as error:
                 return error.code, error.read().decode(), error.headers
 
         self.assertEqual(call("/")[0], 200)
         self.assertEqual(call("/../core.py")[0], 404)
-        for path in ("state", "settings", "run", "pair", "tickets", "tickets/test"):
+        for path in ("state", "settings", "run", "pair", "tickets", "tickets/test", "repo/delete"):
             self.assertEqual(call(f"/api/{path}", {})[0], 401, path)
         self.assertEqual(call("/api/login", {"password": "falsch"})[0], 401)
         cookie = "am_session=99999999999.abc"
@@ -331,6 +425,35 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(w.settings.get()["tickets"]["key"], "itw_test")
         self.assertEqual(json.loads(call("/api/tickets", {"short": "Hallo"})[1]), {"ticket": 1})
         self.assertEqual(call("/api/settings", {"devices": [{"name": "x", "address": "-s evil"}]})[0], 400)
+
+        apk = self.signed_apk("up.apk", "x.up", 5).read_bytes()
+        own_cookie, cookie = cookie, ""
+        self.assertEqual(call("/api/repo/upload", apk, web.APK_TYPE)[0], 401)
+        self.assertEqual(call("/fdroid/repo/entry.jar")[0], 200)  # die Quelle selbst braucht keine Anmeldung
+        for name in ("../settings.json", "..%2fsettings.json", "repo.json", "", "entry.jar.tmp"):
+            self.assertEqual(call("/fdroid/repo/" + name)[0], 404, name)
+        cookie = own_cookie
+        self.assertEqual(call("/api/repo/upload", b"kein apk", web.APK_TYPE)[0], 400)
+        listing = json.loads(call("/api/repo/upload", apk, web.APK_TYPE)[1])["repo"]["apps"]
+        (uploaded,) = listing[0]["versions"]
+        name = "/fdroid/repo/" + w.repo.files()[uploaded["sha256"]]["file"]
+        status, body, headers = call(name, Range="bytes=10-")
+        self.assertEqual((status, headers["Content-Length"]), (206, str(len(apk) - 10)))
+        self.assertEqual(call(name, Range=f"bytes={len(apk)}-")[0], 416)
+        secret = "geheim-geheim_1"
+        config = {"enabled": True, "url": "https://apps.test/fdroid/repo", "password": secret}
+        link = json.loads(call("/api/settings", {"repo": config})[1])["repo"]["app_link"]
+        self.assertEqual(link, f"fdroidrepos://fdroid:{secret}@apps.test/fdroid/repo?fingerprint={w.repo.fingerprint().upper()}")
+        self.assertEqual(call(name)[0], 200)  # angemeldet in der Verwaltung
+        cookie = ""
+        self.assertEqual(call(name)[0], 401)
+        self.assertEqual(call(name, Authorization="Basic falsch")[0], 401)
+        basic = {"Authorization": "Basic " + base64.b64encode(f"fdroid:{secret}".encode()).decode()}
+        self.assertEqual(call(name, **basic)[0], 200)
+        cookie = own_cookie
+        call("/api/settings", {"repo": {**config, "enabled": False}})
+        self.assertEqual(call(name, **basic)[0], 404)
+        self.assertEqual(json.loads(call("/api/repo/delete", {"sha256": uploaded["sha256"]})[1])["repo"]["apps"], [])
 
         call("/api/run", {"install": True})
         deadline = time.time() + 15

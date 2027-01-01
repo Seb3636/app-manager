@@ -19,6 +19,7 @@ def main():
     settings = Settings(data_dir)
     worker = Worker(settings, data_dir)
     server = make_server(("", int(os.environ.get("PORT", "8096"))), settings, worker, data_dir)
+    worker.repo.prepare()
     worker.request()  # beim Start nur prüfen, installiert wird nach Zeitplan
     threading.Thread(target=worker.loop, daemon=True).start()
     logging.info("Weboberfläche auf Port %s", server.server_port)

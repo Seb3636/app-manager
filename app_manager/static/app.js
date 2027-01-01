@@ -30,7 +30,9 @@ function toast(text, level = '') {
 async function api(path, data) {
   let response
   try {
-    response = await fetch(`/api/${path}`, data === undefined ? {} : {
+    response = await fetch(`/api/${path}`, data === undefined ? {} : data instanceof File ? {
+      method: 'POST', headers: { 'Content-Type': 'application/vnd.android.package-archive' }, body: data,
+    } : {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
     })
   } catch {
@@ -270,6 +272,79 @@ function viewDevice(id) {
   ]
 }
 
+const megabytes = bytes => `${(bytes / 1048576).toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB`
+
+async function upload(files) {
+  for (const file of files) {
+    toast(`${file.name} wird hochgeladen`)
+    state = await api('repo/upload', file)
+    toast(`${file.name} aufgenommen`)
+  }
+  draw()
+}
+
+async function copyText(text) {
+  // navigator.clipboard gibt es nur über HTTPS.
+  if (navigator.clipboard) return navigator.clipboard.writeText(text)
+  const area = h('textarea', { value: text })
+  document.body.append(area)
+  area.select()
+  const copied = document.execCommand('copy')
+  area.remove()
+  if (!copied) throw new Error('Kopieren nicht möglich, bitte den Text markieren')
+}
+
+function repoAccess() {
+  const config = state.settings.repo
+  const settings = h('a', { class: 'link', href: '#/einstellungen' }, 'Einstellungen öffnen')
+  if (!config.enabled) return h('div', { class: 'card' }, h('p', {}, 'Die Paketquelle ist abgeschaltet.'), settings)
+  if (!config.url) {
+    return h('div', { class: 'card' },
+      h('p', {}, 'Trage in den Einstellungen die HTTPS-Adresse ein, unter der die Handys den App-Manager erreichen. Danach erscheinen hier Link und QR-Code für die F-Droid-App.'), settings)
+  }
+  return h('div', { class: 'card access' },
+    h('img', { src: `/api/repo/qr.svg?${encodeURIComponent(config.url + config.password)}`, alt: 'QR-Code zum Hinzufügen der Paketquelle', width: 168, height: 168 }),
+    h('div', { class: 'stack' },
+      h('h2', {}, 'In F-Droid hinzufügen'),
+      h('p', { class: 'sub' }, 'QR-Code mit dem Handy scannen oder den Link in F-Droid unter Einstellungen > Paketquellen einfügen.'),
+      h('code', {}, state.repo.link),
+      !config.url.startsWith('https:') && h('p', { class: 'warn' }, 'Die F-Droid-App verweigert Adressen ohne HTTPS.'),
+      config.password && h('p', { class: 'hint' }, 'Link und QR-Code enthalten das Passwort der Paketquelle.'),
+      h('div', { class: 'bar' },
+        button('Link kopieren', () => copyText(state.repo.link), '', 'Link kopiert'),
+        h('a', { class: 'link', href: state.repo.app_link }, 'Auf diesem Gerät in F-Droid öffnen'))))
+}
+
+function viewRepo() {
+  const input = h('input', { type: 'file', accept: '.apk,application/vnd.android.package-archive', multiple: true, hidden: true })
+  const pick = h('button', { type: 'button', class: 'primary', onclick: () => input.click() }, 'APK hochladen')
+  input.addEventListener('change', () => act(pick, () => upload([...input.files])))
+  const version = (app, v) => h('div', { class: 'row' },
+    h('div', { class: 'main' },
+      h('div', {}, v.version),
+      h('div', { class: 'sub' }, [`Build ${v.code}`, v.abis.length && v.abis.join(', '), megabytes(v.size), when(v.added)].filter(Boolean).join(', '))),
+    h('div', { class: 'side' }, v.source === 'github' ? `GitHub: ${v.origin}` : 'Hochgeladen'),
+    v.source === 'upload' && button('Löschen', async () => {
+      if (!confirm(`${v.name} ${v.version} aus der Paketquelle löschen? Installierte Apps bleiben auf den Geräten.`)) return
+      state = await api('repo/delete', { sha256: v.sha256 })
+      draw()
+    }, 'plain danger'))
+  return [
+    h('div', { class: 'bar' },
+      h('div', { class: 'grow' }, h('h1', {}, 'Paketquelle'),
+        h('p', { class: 'sub' }, state.busy ? statusLine() : 'Eigene Apps für F-Droid und für die Updates per ADB')),
+      input, pick),
+    repoAccess(),
+    state.repo.apps.length
+      ? state.repo.apps.map(app => h('section', { class: 'rows' },
+        h('div', { class: 'row head' },
+          app.icon && h('img', { src: `/fdroid/repo/${app.icon}`, alt: '', width: 36, height: 36 }),
+          h('div', { class: 'main' }, h('div', { class: 'title' }, app.name), h('div', { class: 'sub' }, app.package))),
+        app.versions.map(v => version(app, v))))
+      : h('div', { class: 'rows' }, h('div', { class: 'empty' }, 'Noch keine Apps. Lade eine APK hoch oder trage in den Einstellungen Apps aus GitHub-Releases ein.')),
+  ]
+}
+
 function viewLog() {
   const names = { ok: 'ok', warn: 'warn', error: 'crit' }
   return [
@@ -333,6 +408,16 @@ function viewSettings() {
         'Paketname, Leerzeichen, besitzer/projekt. Optional danach ein Dateifilter (Regex) und "vorab" für Vorabversionen.'),
     ], f => ({ repos: lines(f.repos.value), github: parseGithub(f.github.value) })),
 
+    form('Eigene Paketquelle', [
+      check('Als F-Droid-Paketquelle bereitstellen', h('input', { type: 'checkbox', name: 'enabled', checked: s.repo.enabled })),
+      check('Apps aus GitHub-Releases aufnehmen', h('input', { type: 'checkbox', name: 'mirror', checked: s.repo.github })),
+      h('div', { class: 'fields' },
+        field('Öffentliche Adresse', h('input', { name: 'url', type: 'url', value: s.repo.url, placeholder: 'https://apps.example.de' })),
+        field('Name in F-Droid', h('input', { name: 'name', value: s.repo.name, maxlength: 60 })),
+        field('Passwort (leer = ohne)', h('input', { name: 'password', value: s.repo.password, autocomplete: 'off', maxlength: 64 }))),
+      h('p', { class: 'hint' }, 'F-Droid verlangt HTTPS. Im Reverse Proxy genügt es, den Pfad /fdroid/repo/ weiterzuleiten. Nach einer Änderung des Passworts müssen die Handys die Quelle neu hinzufügen.'),
+    ], f => ({ repo: { enabled: f.enabled.checked, github: f.mirror.checked, url: f.url.value, name: f.name.value, password: f.password.value } })),
+
     form('Ausnahmen', h('div', { class: 'fields' },
       field('Nie aktualisieren (alle Geräte)', h('textarea', { name: 'exclude', value: s.exclude.join('\n'), placeholder: 'Paketname pro Zeile' })),
       field('System-Apps, die auch aktualisiert werden', h('textarea', { name: 'include', value: s.include.join('\n'), placeholder: 'Paketname pro Zeile' }))),
@@ -359,12 +444,13 @@ function showLogin() {
 function draw() {
   if (!state) return
   const [, page, id] = location.hash.split('/')
-  const views = { geraet: () => viewDevice(id), protokoll: viewLog, einstellungen: viewSettings }
+  const views = { geraet: () => viewDevice(id), paketquelle: viewRepo, protokoll: viewLog, einstellungen: viewSettings }
   const link = (href, label, current) => h('a', { href, 'aria-current': current && 'page' }, label)
   const focus = document.activeElement?.id === 'search' && document.activeElement.selectionStart
   root.replaceChildren(
     h('header', {}, h('div', {}, h('a', { class: 'brand', href: '#/' }, 'App-Manager'),
-      h('nav', {}, link('#/', 'Geräte', !page || page === 'geraet'), link('#/protokoll', 'Protokoll', page === 'protokoll'),
+      h('nav', {}, link('#/', 'Geräte', !page || page === 'geraet'), link('#/paketquelle', 'Paketquelle', page === 'paketquelle'),
+        link('#/protokoll', 'Protokoll', page === 'protokoll'),
         link('#/einstellungen', 'Einstellungen', page === 'einstellungen')),
       button('Abmelden', async () => { await api('logout', {}); state = null; showLogin() }, 'plain'))),
     h('main', {}, (views[page] || viewDevices)()))

@@ -1,7 +1,7 @@
 FROM ubuntu:24.04
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends aapt adb ca-certificates python3 tzdata \
+ && apt-get install -y --no-install-recommends aapt adb ca-certificates openssl python3 qrencode tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && userdel --remove ubuntu \
  && useradd --uid 1000 --home-dir /data --create-home app

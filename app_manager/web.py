@@ -1,5 +1,6 @@
 """Weboberfläche: statische Dateien und JSON-API hinter einem Passwort."""
 
+import base64
 import hashlib
 import hmac
 import json
@@ -7,6 +8,9 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from http.cookies import CookieError, SimpleCookie
@@ -26,6 +30,12 @@ FILES = {
 }
 SESSION_DAYS = 30
 MAX_BODY = 1 << 20
+MAX_APK = 1 << 30
+APK_TYPE = "application/vnd.android.package-archive"
+REPO_PATH = "/fdroid/repo/"
+REPO_USER = "fdroid"
+REPO_TYPES = {".apk": APK_TYPE, ".jar": "application/java-archive", ".json": "application/json",
+              ".png": "image/png", ".webp": "image/webp"}
 
 
 class Auth:
@@ -78,17 +88,73 @@ class Api:
         self.routes = {
             "/api/state": self.state, "/api/settings": self.save_settings, "/api/run": self.run,
             "/api/pair": self.pair, "/api/tickets": self.ticket, "/api/tickets/test": self.test_tickets,
+            "/api/repo/delete": self.delete_apk,
         }
 
     def state(self, _):
-        return {**self.worker.snapshot(), "settings": self.settings.public()}
+        return {**self.worker.snapshot(), "settings": self.settings.public(), "repo": self.repo_state()}
+
+    def repo_link(self, scheme_prefix=False):
+        """Adresse samt Fingerabdruck; mit fdroidrepos:// öffnet sie direkt die F-Droid-App."""
+        config = self.settings.get()["repo"]
+        if not config["url"]:
+            return ""
+        scheme, rest = config["url"].split("://", 1)
+        if scheme_prefix:
+            scheme = {"https": "fdroidrepos", "http": "fdroidrepo"}[scheme]
+        login = f"{REPO_USER}:{config['password']}@" if config["password"] else ""
+        return f"{scheme}://{login}{rest}{REPO_PATH.rstrip('/')}?fingerprint={self.worker.repo.fingerprint().upper()}"
+
+    def repo_state(self):
+        apps = {}
+        for sha256, e in self.worker.repo.files().items():
+            app = apps.setdefault(e["package"], {"package": e["package"], "versions": []})
+            app["versions"].append({
+                "sha256": sha256, "name": e["name"], "icon": e["icon"], "code": e["manifest"]["versionCode"],
+                "version": e["manifest"]["versionName"], "abis": e["manifest"].get("nativecode", []),
+                "size": e["size"], "added": e["added"] / 1000, "origin": e["origin"], "source": e["source"],
+            })
+        for app in apps.values():
+            app["versions"].sort(key=lambda v: (v["code"], v["added"]), reverse=True)
+            app |= {k: app["versions"][0][k] for k in ("name", "icon")}
+        return {"link": self.repo_link(), "app_link": self.repo_link(True),
+                "apps": sorted(apps.values(), key=lambda a: a["name"].lower())}
+
+    def delete_apk(self, data):
+        for entry in self.worker.repo.remove(str(data.get("sha256") or "")):
+            self.worker.event("info", f"Paketquelle: {entry['name']} {entry['manifest']['versionName']} gelöscht")
+            self.worker.request()
+        return self.state(None)
+
+    def upload(self, stream, length):
+        with tempfile.TemporaryDirectory(dir=self.worker.repo.dir) as tmp:
+            path = Path(tmp) / "upload.apk"
+            with open(path, "wb") as out:
+                while length and (chunk := stream.read(min(length, 1 << 20))):
+                    out.write(chunk)
+                    length -= len(chunk)
+            if length:
+                raise ApiError(400, "Die Datei kam unvollständig an")
+            entry = self.worker.repo.add(path, "upload")
+        self.worker.event("ok", f"Paketquelle: {entry['name']} {entry['manifest']['versionName']} hochgeladen")
+        self.worker.request()
+        return self.state(None)
+
+    def qr_code(self):
+        link = self.repo_link(True)
+        if not link:
+            raise ApiError(404, "Keine Adresse eingetragen")
+        return subprocess.run(["qrencode", "-t", "SVG", "-o", "-"], input=link.encode(),
+                              capture_output=True, check=True).stdout
 
     def save_settings(self, data):
         before = self.settings.get()
         self.settings.update(data)
         self.worker.settings_changed()
         after = self.settings.get()
-        if any(before[k] != after[k] for k in ("repos", "github", "exclude", "include")):
+        if before["repo"] != after["repo"]:
+            self.worker.repo.rebuild()
+        if any(before[k] != after[k] for k in ("repos", "github", "exclude", "include", "repo")):
             self.worker.request()
         else:
             addresses = {d["id"]: d["address"] for d in before["devices"]}
@@ -172,7 +238,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path == "/healthz":
+        if path.startswith(REPO_PATH):
+            self._repo_file(path.removeprefix(REPO_PATH))
+        elif path == "/api/repo/qr.svg":
+            self._dispatch(path, {}, lambda _: self.server.api.qr_code(), "image/svg+xml")
+        elif path == "/healthz":
             self._send(200, {"ok": True})
         elif path in FILES:
             name, content_type = FILES[path]
@@ -182,7 +252,61 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "Nicht gefunden"})
 
+    def do_HEAD(self):
+        path = self.path.split("?")[0]
+        if path.startswith(REPO_PATH):
+            self._repo_file(path.removeprefix(REPO_PATH))
+        else:
+            self._send(404, {"error": "Nicht gefunden"})
+
+    def _repo_authorized(self, password):
+        scheme, _, value = self.headers.get("Authorization", "").partition(" ")
+        expected = base64.b64encode(f"{REPO_USER}:{password}".encode())
+        return scheme.lower() == "basic" and hmac.compare_digest(value.strip().encode(), expected)
+
+    def _repo_file(self, name):
+        """Liefert die Paketquelle aus. F-Droid kennt nur Basic Auth, keine Anmeldung per Cookie."""
+        config = self.server.api.settings.get()["repo"]
+        path = self.server.api.worker.repo.path(name) if config["enabled"] else None
+        # Die Verwaltung zeigt Icons von hier, deshalb gilt auch ihre Anmeldung.
+        if config["password"] and not self._repo_authorized(config["password"]) and not self._authorized():
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="F-Droid"')
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        try:
+            file = open(path, "rb") if path else None
+        except FileNotFoundError:  # gerade gelöscht
+            file = None
+        if not file:
+            return self._send(404, {"error": "Nicht gefunden"})
+        with file:
+            size = os.fstat(file.fileno()).st_size
+            # F-Droid setzt abgebrochene Downloads mit "bytes=N-" fort.
+            resume = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
+            start = int(resume[1]) if resume else 0
+            if start and start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            self.send_response(206 if resume else 200)
+            if resume:
+                self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(size - start))
+            self.send_header("Content-Type", REPO_TYPES[path.suffix])
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # Der Index muss immer frisch sein, APKs und Icons tragen ihre Prüfsumme im Namen.
+            self.send_header("Cache-Control", "no-cache" if path.suffix in (".jar", ".json") else "private, max-age=86400")
+            self.end_headers()
+            if self.command != "HEAD":
+                file.seek(start)
+                shutil.copyfileobj(file, self.wfile, 1 << 18)
+
     def do_POST(self):
+        if self.path == "/api/repo/upload":
+            return self._upload()
         # Fremde Seiten können JSON nicht ohne CORS-Freigabe schicken (Schutz vor CSRF).
         if self.headers.get_content_type() != "application/json":
             return self._send(415, {"error": "JSON erwartet"})
@@ -204,14 +328,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True}, cookie="")
         self._dispatch(self.path, data)
 
-    def _dispatch(self, path, data):
+    def _upload(self):
+        # Auch dieser Typ geht nicht ohne CORS-Freigabe über fremde Seiten.
+        if self.headers.get_content_type() != APK_TYPE:
+            return self._send(415, {"error": "APK erwartet"})
+        length = self.headers.get("Content-Length") or ""
+        if not length.isdigit() or not 0 < int(length) <= MAX_APK:
+            return self._send(413, {"error": "Die Datei ist leer oder größer als 1 GB"})
+        self._dispatch(self.path, {}, lambda _: self.server.api.upload(self.rfile, int(length)))
+
+    def _dispatch(self, path, data, route=None, content_type="application/json"):
         if not self._authorized():
             return self._send(401, {"error": "Nicht angemeldet"})
-        route = self.server.api.routes.get(path)
+        route = route or self.server.api.routes.get(path)
         if not route:
             return self._send(404, {"error": "Nicht gefunden"})
         try:
-            self._send(200, route(data))
+            self._send(200, route(data), content_type)
         except ApiError as error:
             self._send(error.status, {"error": str(error)})
         except (ValueError, TypeError, AttributeError) as error:

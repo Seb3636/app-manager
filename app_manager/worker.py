@@ -12,6 +12,7 @@ from . import tickets
 from .core import (
     Device, DeviceError, InstallError, Sources, best_per_signer, download, read_json, write_json,
 )
+from .repo import Repo
 
 log = logging.getLogger("app-manager")
 
@@ -85,6 +86,7 @@ def next_run(schedule, now):
 class Worker:
     def __init__(self, settings, data_dir):
         self.settings = settings
+        self.repo = Repo(settings, data_dir)
         self.data_dir = data_dir
         self.failures = Failures(data_dir / "failures.json")
         self.state_path = data_dir / "state.json"
@@ -192,10 +194,12 @@ class Worker:
     def run(self, job):
         settings = self.settings.get()
         devices = [d for d in settings["devices"] if job["devices"] is None or d["id"] in job["devices"]]
+        if job["devices"] is None:
+            self._sync_repo(settings)
         if not devices:
             return
         self._progress("Quellen werden geladen")
-        sources = Sources(settings["repos"], settings["github"], self.data_dir)
+        sources = Sources(settings["repos"], settings["github"], self.data_dir, self.repo.sources())
         with self.wake:
             self.state["sources"] = {
                 r: {"error": sources.errors.get(r), "time": time.time()} for r in settings["repos"]
@@ -210,6 +214,15 @@ class Worker:
                     if self.pending:
                         self.retry_at = dt.datetime.now() + dt.timedelta(minutes=settings["retry_minutes"])
                 self._save()
+
+    def _sync_repo(self, settings):
+        """GitHub-Apps in die eigene Paketquelle übernehmen; abgeschaltet heißt: wieder entfernen."""
+        config = settings["repo"]
+        apps = settings["github"] if config["enabled"] and config["github"] else []
+        self._progress("Paketquelle wird abgeglichen")
+        self.repo.sync_github(apps, Sources([], apps, self.data_dir), self._progress, self.event)
+        with self.wake:
+            self._save()
 
     def _device(self, entry, job, settings, sources):
         """Liefert True, wenn das Gerät vollständig abgearbeitet wurde."""

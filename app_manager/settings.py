@@ -18,6 +18,7 @@ DEFAULTS = {
     "schedule": "04:00",
     "retry_minutes": 30,
     "auto_update": True,
+    "repo": {"enabled": True, "url": "", "name": "App-Manager", "password": "", "github": True},
     "tickets": {"enabled": False, "url": "", "key": "", "offline_days": 3, "on_rejected": True},
 }
 
@@ -90,6 +91,21 @@ def _tickets(raw, old):
     return tickets
 
 
+def _repo(raw):
+    url = str(raw.get("url") or "").strip()
+    password = str(raw.get("password") or "").strip()
+    # Steckt auch im Link für die App, deshalb nur Zeichen, die dort nichts bedeuten.
+    if password and not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", password):
+        raise ValueError("Passwort der Paketquelle: 12 bis 64 Zeichen, nur Buchstaben, Ziffern, - und _")
+    return {
+        "enabled": bool(raw.get("enabled")),
+        "url": _url(url, "Ungültige Adresse der Paketquelle").removesuffix("/fdroid/repo") if url else "",
+        "name": str(raw.get("name") or "").strip()[:60] or "App-Manager",
+        "password": password,
+        "github": bool(raw.get("github")),
+    }
+
+
 def validate(raw, old):
     """Nimmt auch Teiländerungen an; was fehlt, bleibt wie in old."""
     raw = {**old, **{k: v for k, v in raw.items() if k in DEFAULTS}}
@@ -114,6 +130,7 @@ def validate(raw, old):
         "schedule": schedule,
         "retry_minutes": _number(raw["retry_minutes"], 1, 1440, "Abstand der Wiederholungen"),
         "auto_update": bool(raw["auto_update"]),
+        "repo": _repo(raw["repo"]),
         "tickets": _tickets(raw["tickets"], old["tickets"]),
     }
 
