@@ -2,6 +2,7 @@
 
 import datetime as dt
 import functools
+import gzip
 import hashlib
 import http.server
 import io
@@ -53,6 +54,18 @@ print("sdkVersion:'21'")
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        # Der Index kommt wie bei den echten Repos gzip-komprimiert.
+        if not self.path.endswith("index-v2.json"):
+            return super().do_GET()
+        body = gzip.compress(Path(self.translate_path(self.path)).read_bytes())
+        self.send_response(200)
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def log_message(self, *args):
         pass
 

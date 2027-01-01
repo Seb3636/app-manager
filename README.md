@@ -5,6 +5,9 @@ Er verbindet sich einmal täglich per ADB mit jedem Gerät, vergleicht die insta
 F-Droid-Repos und GitHub-Releases und installiert neuere Versionen ohne Rückfrage am Gerät.
 Root wird nur einmalig für den festen ADB-Port gebraucht.
 
+Beim Einlesen des F-Droid-Index braucht der Container kurzzeitig rund 700 MB RAM. Der erste Lauf
+dauert einige Minuten, weil der IzzyOnDroid-Server langsam liefert.
+
 ## Einrichtung
 
 ### 1. Container starten

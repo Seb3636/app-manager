@@ -3,6 +3,7 @@
 
 import argparse
 import datetime as dt
+import gzip
 import hashlib
 import io
 import json
@@ -124,8 +125,11 @@ def open_url(url, headers=None):
 
 def download(url, target, sha256=None):
     digest = hashlib.sha256()
-    with open_url(url) as response, open(target, "wb") as out:
-        while chunk := response.read(1 << 20):
+    # Die Indizes sind groß; komprimiert ist es nur ein Bruchteil.
+    with open_url(url, {"Accept-Encoding": "gzip"}) as response, open(target, "wb") as out:
+        zipped = response.headers.get("Content-Encoding") == "gzip"
+        source = gzip.GzipFile(fileobj=response) if zipped else response
+        while chunk := source.read(1 << 20):
             digest.update(chunk)
             out.write(chunk)
     if sha256 and digest.hexdigest() != sha256:
